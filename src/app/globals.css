@@ -43,3 +43,11 @@ input {
 .fa {
   font-family: var(--font-fa), var(--font-sans), sans-serif;
 }
+
+.scroll-row {
+  scrollbar-width: none;
+}
+
+.scroll-row::-webkit-scrollbar {
+  display: none;
+}

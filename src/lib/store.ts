@@ -16,11 +16,10 @@ export const BAMABIN_API_BASE = "https://bamabin.com/api";
 const defaultSettings = (): AppSettings => ({
   bamabinApiBase: process.env.BAMABIN_API_BASE?.trim() || BAMABIN_API_BASE,
   bamabinToken: process.env.BAMABIN_TOKEN?.trim() || "",
+  bamabinUsername: process.env.BAMABIN_USERNAME?.trim() || "",
   bamabinDbPath:
     process.env.BAMABIN_DB_PATH?.trim() ||
     path.join(os.homedir(), "Library/Application Support/com.bamabin.app/bamabin.db"),
-  funMunUrl: process.env.FUN_MUN_URL?.trim() || "",
-  funMunToken: process.env.FUN_MUN_TOKEN?.trim() || "",
 });
 
 function useBlob() {

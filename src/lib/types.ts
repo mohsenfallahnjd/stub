@@ -1,4 +1,4 @@
-export type WatchStatus = "queue" | "watching" | "watched";
+export type WatchStatus = "queue" | "watching" | "paused" | "watched";
 export type MediaKind = "movie" | "series";
 
 export type LibraryItem = {
@@ -13,14 +13,22 @@ export type LibraryItem = {
   imdbRating?: number;
   tmdbId?: number;
   bamabinId?: number;
-  funMunId?: string;
   pageUrl?: string;
   status: WatchStatus;
+  favorite?: boolean;
   season?: number;
   episode?: number;
   progressPercent?: number;
   watchedAt?: string;
   updatedAt: string;
+  episodes?: EpisodeProgress[];
+};
+
+export type EpisodeProgress = {
+  season: number;
+  episode: number;
+  state: "watched" | "viewing";
+  progressPercent?: number;
 };
 
 export type SearchHit = {
@@ -42,7 +50,36 @@ export type SearchHit = {
 export type AppSettings = {
   bamabinApiBase: string;
   bamabinToken: string;
+  bamabinUsername: string;
   bamabinDbPath: string;
-  funMunUrl: string;
-  funMunToken: string;
+};
+
+export type TitleDetail = {
+  id: number;
+  kind: MediaKind;
+  title: string;
+  faTitle?: string;
+  year?: number;
+  posterUrl?: string;
+  backdropUrl?: string;
+  overview?: string;
+  overviewFa?: string;
+  imdbId?: string;
+  imdbRating?: number;
+  imdbVotes?: number;
+  rotten?: string;
+  metacritic?: string;
+  runtime?: string;
+  age?: string;
+  statusText?: string;
+  updateText?: string;
+  countries: string[];
+  languages: string[];
+  networks: string[];
+  cast: string[];
+  likePercent?: number;
+  pageUrl?: string;
+  season?: number;
+  episode?: number;
+  seasons: { season: number; episodes: number[] }[];
 };

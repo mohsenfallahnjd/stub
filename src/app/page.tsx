@@ -1,9 +1,15 @@
 import { Library } from "@/components/Library";
-import { readLibrary } from "@/lib/store";
+import { readLibrary, readSettings } from "@/lib/store";
 
 export const dynamic = "force-dynamic";
 
 export default async function HomePage() {
-  const items = await readLibrary();
-  return <Library initialItems={items} />;
+  const [items, settings] = await Promise.all([readLibrary(), readSettings()]);
+  return (
+    <Library
+      initialItems={items}
+      loggedIn={Boolean(settings.bamabinToken)}
+      username={settings.bamabinUsername}
+    />
+  );
 }

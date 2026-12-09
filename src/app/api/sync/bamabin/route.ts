@@ -25,10 +25,17 @@ export async function POST() {
     const merged = items.map((item) => {
       const prev = previous.get(item.id);
       if (!prev) return item;
+      const episodes = [...(prev.episodes ?? [])];
+      for (const episode of item.episodes ?? []) {
+        const index = episodes.findIndex((row) => row.season === episode.season && row.episode === episode.episode);
+        if (index < 0) episodes.push(episode);
+        else episodes[index] = episode;
+      }
       return {
         ...item,
-        funMunId: prev.funMunId ?? item.funMunId,
         tmdbId: prev.tmdbId ?? item.tmdbId,
+        favorite: prev.favorite,
+        episodes: episodes.length ? episodes : undefined,
         status: rankStatus(prev.status) > rankStatus(item.status) ? prev.status : item.status,
       };
     });

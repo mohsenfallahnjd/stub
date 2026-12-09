@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { promisify } from "node:util";
 import { asKind, cleanCatalogTitle, decodeText, publicPageUrl } from "./media";
-import type { LibraryItem, MediaKind, SearchHit, WatchStatus } from "./types";
+import type { EpisodeProgress, LibraryItem, MediaKind, SearchHit, WatchStatus } from "./types";
 
 type LocalWatch = {
   id: number;
@@ -12,6 +12,7 @@ type LocalWatch = {
   watchedAt?: string;
   movieMarked: boolean;
   seriesTouched: boolean;
+  episodes: EpisodeProgress[];
 };
 
 type BamabinPost = {
@@ -43,6 +44,27 @@ async function sqliteJson<T>(dbPath: string, sql: string): Promise<T[]> {
   return JSON.parse(stdout) as T[];
 }
 
+function rememberEpisode(row: LocalWatch, mark: EpisodeProgress) {
+  const index = row.episodes.findIndex(
+    (episode) => episode.season === mark.season && episode.episode === mark.episode,
+  );
+  if (index < 0) row.episodes.push(mark);
+  else row.episodes[index] = mark;
+}
+
+function normalizeWatch(row: LocalWatch): LocalWatch {
+  if (!row.episodes.length) return row;
+  row.episodes = row.episodes.map((episode) => {
+    const current = episode.season === row.season && episode.episode === row.episode;
+    const percent = row.progressPercent ?? episode.progressPercent ?? 100;
+    if (current && percent < 95) {
+      return { ...episode, state: "viewing", progressPercent: percent };
+    }
+    return { ...episode, state: "watched", progressPercent: 100 };
+  });
+  return row;
+}
+
 export async function readLocalWatches(dbPath: string): Promise<LocalWatch[]> {
   if (!existsSync(dbPath)) return [];
   try {
@@ -64,7 +86,7 @@ export async function readLocalWatches(dbPath: string): Promise<LocalWatch[]> {
 
     const map = new Map<number, LocalWatch>();
     const touch = (id: number) => {
-      const row = map.get(id) ?? { id, movieMarked: false, seriesTouched: false };
+      const row = map.get(id) ?? { id, movieMarked: false, seriesTouched: false, episodes: [] };
       map.set(id, row);
       return row;
     };
@@ -82,6 +104,12 @@ export async function readLocalWatches(dbPath: string): Promise<LocalWatch[]> {
       const at = stamp(episode.time);
       if (at && (!row.watchedAt || at > row.watchedAt)) row.watchedAt = at;
       if (episode.season > 0 || episode.episode > 0) {
+        rememberEpisode(row, {
+          season: episode.season,
+          episode: episode.episode,
+          state: "watched",
+          progressPercent: 100,
+        });
         const newer =
           (episode.season ?? 0) > (row.season ?? 0) ||
           ((episode.season ?? 0) === (row.season ?? 0) && (episode.episode ?? 0) >= (row.episode ?? 0));
@@ -101,6 +129,14 @@ export async function readLocalWatches(dbPath: string): Promise<LocalWatch[]> {
       const newer =
         (row.season ?? 0) > (item.season ?? 0) ||
         ((row.season ?? 0) === (item.season ?? 0) && (row.episode ?? 0) >= (item.episode ?? 0));
+      if (row.season > 0 || row.episode > 0) {
+        rememberEpisode(item, {
+          season: row.season,
+          episode: row.episode,
+          state: percent != null && percent < 95 ? "viewing" : "watched",
+          progressPercent: percent,
+        });
+      }
       if (newer || item.season == null) {
         if (row.season > 0 || row.episode > 0) {
           item.season = row.season;
@@ -110,7 +146,7 @@ export async function readLocalWatches(dbPath: string): Promise<LocalWatch[]> {
       }
     }
 
-    return [...map.values()];
+    return [...map.values()].map(normalizeWatch);
   } catch (error) {
     const message = error instanceof Error ? error.message : "Could not read Bamabin database";
     throw new Error(message);
@@ -118,10 +154,8 @@ export async function readLocalWatches(dbPath: string): Promise<LocalWatch[]> {
 }
 
 async function fetchPost(apiBase: string, id: number, token: string): Promise<BamabinPost | null> {
-  const headers: Record<string, string> = { Accept: "application/json" };
-  if (token) headers.Authorization = `Bearer ${token}`;
   const response = await fetch(`${apiBase.replace(/\/$/, "")}/post/${id}`, {
-    headers,
+    headers: authHeaders(token),
     cache: "no-store",
   });
   if (!response.ok) return null;
@@ -159,7 +193,350 @@ function toItem(post: BamabinPost, local: LocalWatch | undefined, now: string): 
     progressPercent: local?.progressPercent,
     watchedAt: local?.watchedAt,
     updatedAt: local?.watchedAt || now,
+    episodes: local?.episodes?.length ? local.episodes : undefined,
   };
+}
+
+type RemoteWatch = {
+  id: number;
+  season?: number;
+  episode?: number;
+  watched?: boolean;
+  queued?: boolean;
+};
+
+function asNumber(value: unknown): number | undefined {
+  const number = typeof value === "number" ? value : typeof value === "string" ? Number(value) : NaN;
+  return Number.isFinite(number) ? number : undefined;
+}
+
+function walkWatches(node: unknown, found: Map<number, RemoteWatch>, depth = 0) {
+  if (depth > 7 || node == null) return;
+  if (Array.isArray(node)) {
+    for (const item of node) walkWatches(item, found, depth + 1);
+    return;
+  }
+  if (typeof node !== "object") return;
+  const obj = node as Record<string, unknown>;
+  const id = asNumber(obj.id);
+  const title = typeof obj.title === "string" ? obj.title : typeof obj.fa_title === "string" ? obj.fa_title : "";
+  if (id && id > 100 && title && !title.startsWith("http")) {
+    const prev = found.get(id) ?? { id };
+    const season = asNumber(obj.watch_season_id ?? obj.season);
+    const episode = asNumber(obj.watch_episode_id ?? obj.episode);
+    if (season && season > 0) prev.season = season;
+    if (episode && episode > 0) prev.episode = episode;
+    const status = typeof obj.watch_status === "string" ? obj.watch_status : "";
+    if (status === "watched" || status === "done" || status === "complete") prev.watched = true;
+    if (obj.is_in_watchlist === true) prev.queued = true;
+    found.set(id, prev);
+  }
+  for (const value of Object.values(obj)) {
+    if (value && typeof value === "object") walkWatches(value, found, depth + 1);
+  }
+}
+
+async function bamabinJson(apiBase: string, path: string, token: string) {
+  const response = await fetch(`${apiBase.replace(/\/$/, "")}${path}`, {
+    headers: authHeaders(token),
+    cache: "no-store",
+  });
+  const text = await response.text();
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+function tokenAccess(token: string): string | undefined {
+  const part = token.split(".")[1];
+  if (!part) return undefined;
+  try {
+    const payload = JSON.parse(Buffer.from(part, "base64url").toString()) as { access?: unknown };
+    return typeof payload.access === "string" ? payload.access : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function collectPosts(node: unknown, found: Map<number, BamabinPost>, depth = 0) {
+  if (depth > 6 || node == null) return;
+  if (Array.isArray(node)) {
+    for (const item of node) collectPosts(item, found, depth + 1);
+    return;
+  }
+  if (typeof node !== "object") return;
+  const obj = node as BamabinPost & Record<string, unknown>;
+  const id = asNumber(obj.id);
+  const title = typeof obj.title === "string" ? obj.title : typeof obj.fa_title === "string" ? obj.fa_title : "";
+  if (id && id > 100 && title && !title.startsWith("http")) found.set(id, obj);
+  for (const value of Object.values(obj)) {
+    if (value && typeof value === "object") collectPosts(value, found, depth + 1);
+  }
+}
+
+function shelfItem(post: BamabinPost, status: WatchStatus, favorite: boolean): LibraryItem | null {
+  if (!post.id) return null;
+  return {
+    id: `bamabin:${post.id}`,
+    kind: asKind(post.type),
+    title: cleanCatalogTitle(post.title || post.fa_title || "Untitled"),
+    faTitle: post.fa_title || undefined,
+    year: post.years?.[0],
+    posterUrl: typeof post.thumbnail === "string" ? post.thumbnail : undefined,
+    bamabinId: post.id,
+    pageUrl: publicPageUrl(post.link),
+    status,
+    favorite,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+async function readShelf(
+  apiBase: string,
+  token: string,
+  path: string,
+): Promise<{ items: LibraryItem[]; complete: boolean }> {
+  const items: LibraryItem[] = [];
+  const seen = new Set<number>();
+  for (let page = 1; page <= 5; page += 1) {
+    const body = await bamabinJson(apiBase, `${path}?page=${page}`, token);
+    if (!body || typeof body !== "object") return { items, complete: false };
+    const record = body as { message?: string; result?: unknown; data?: unknown };
+    if (record.message === "Unauthorized") return { items, complete: false };
+    const found = new Map<number, BamabinPost>();
+    collectPosts(record.result ?? record.data ?? record, found);
+    let added = 0;
+    for (const post of found.values()) {
+      const item = shelfItem(post, "queue", false);
+      if (!item?.bamabinId || seen.has(item.bamabinId)) continue;
+      seen.add(item.bamabinId);
+      items.push(item);
+      added += 1;
+    }
+    if (added < 12) return { items, complete: true };
+  }
+  return { items, complete: false };
+}
+
+export async function setSavedVideo(apiBase: string, token: string, postId: number, saved: boolean) {
+  if (!token) throw new Error("Bamabin is not signed in.");
+  const url = `${apiBase.replace(/\/$/, "")}/saved-videos-update`;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const form = new FormData();
+    form.append("post_id", String(postId));
+    const response = await fetch(url, {
+      method: "POST",
+      headers: authHeaders(token),
+      body: form,
+      cache: "no-store",
+    });
+    const text = await response.text();
+    let body: { status?: boolean; result?: unknown; message?: string };
+    try {
+      body = JSON.parse(text) as { status?: boolean; result?: unknown; message?: string };
+    } catch {
+      throw new Error("Bamabin did not update the favorite.");
+    }
+    if (!body.status || typeof body.result !== "boolean") {
+      throw new Error(body.message || "Bamabin did not update the favorite.");
+    }
+    if (body.result === saved) return;
+  }
+  throw new Error("Bamabin did not update the favorite.");
+}
+
+export async function fetchAccountShelves(apiBase: string, token: string): Promise<{
+  favorites: LibraryItem[];
+  favoritesComplete: boolean;
+  notWatched: LibraryItem[];
+  limited: boolean;
+  devices: string[];
+}> {
+  if (!token || tokenAccess(token) === "device_limit") {
+    const body = token ? await bamabinJson(apiBase, "/devices", token) : null;
+    const devices: string[] = [];
+    const result = body && typeof body === "object" ? (body as { result?: unknown }).result : undefined;
+    if (Array.isArray(result)) {
+      for (const device of result) {
+        if (device && typeof device === "object" && typeof (device as { name?: unknown }).name === "string") {
+          devices.push((device as { name: string }).name);
+        }
+      }
+    }
+    return { favorites: [], favoritesComplete: false, notWatched: [], limited: Boolean(token), devices };
+  }
+
+  const [favorites, notWatched] = await Promise.all([
+    readShelf(apiBase, token, "/saved-videos"),
+    readShelf(apiBase, token, "/watch_status_posts/not_watched"),
+  ]);
+  return {
+    favorites: favorites.items.map((item) => ({ ...item, favorite: true })),
+    favoritesComplete: favorites.complete,
+    notWatched: notWatched.items,
+    limited: false,
+    devices: [],
+  };
+}
+
+export async function fetchRemoteWatches(apiBase: string, token: string): Promise<RemoteWatch[]> {
+  if (!token) return [];
+  const paths = ["/user/data", "/watchlist/list?page=1", "/watchlist/list?page=2", "/watch-status-posts?page=1"];
+  const bodies = await Promise.all(paths.map((path) => bamabinJson(apiBase, path, token).catch(() => null)));
+  const found = new Map<number, RemoteWatch>();
+  for (const body of bodies) {
+    if (!body || typeof body !== "object") continue;
+    const record = body as { message?: string; result?: unknown; data?: unknown };
+    if (record.message === "Unauthorized") continue;
+    walkWatches(record.result ?? record.data ?? record, found);
+  }
+  return [...found.values()].slice(0, 80);
+}
+
+function findToken(value: unknown, depth = 0): string | undefined {
+  if (depth > 5 || !value || typeof value !== "object") return undefined;
+  const obj = value as Record<string, unknown>;
+  for (const key of ["api_key", "access_token", "token", "new_token"]) {
+    const found = obj[key];
+    if (typeof found === "string" && found.length > 12 && !found.includes(" ")) return found;
+  }
+  for (const child of Object.values(obj)) {
+    const found = findToken(child, depth + 1);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+function findName(value: unknown, depth = 0): string | undefined {
+  if (depth > 4 || !value || typeof value !== "object") return undefined;
+  const obj = value as Record<string, unknown>;
+  for (const key of ["user_name", "username", "name", "display_name"]) {
+    const found = obj[key];
+    if (typeof found === "string" && found.trim()) return found.trim();
+  }
+  for (const child of Object.values(obj)) {
+    const found = findName(child, depth + 1);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+function authHeaders(token?: string): Record<string, string> {
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    "User-Agent": "BAMABIN-DESKTOP",
+  };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+    headers["BAMABIN-API-KEY"] = token;
+  }
+  return headers;
+}
+
+async function postLogin(apiBase: string, username: string, password: string) {
+  const response = await fetch(`${apiBase.replace(/\/$/, "")}/login`, {
+    method: "POST",
+    headers: { ...authHeaders(), "Content-Type": "application/json" },
+    body: JSON.stringify({ username, password }),
+    cache: "no-store",
+  });
+  const text = await response.text();
+  try {
+    return JSON.parse(text) as { status?: boolean; message?: string };
+  } catch {
+    return { status: false, message: "Bamabin rejected the login." };
+  }
+}
+
+export async function loginBamabin(apiBase: string, username: string, password: string) {
+  const body = await postLogin(apiBase, username, password);
+  const token = findToken(body);
+  if (!token) throw new Error(body.message || "Those Bamabin credentials were not accepted.");
+  return { token, username: findName(body) || username };
+}
+
+function namesOf(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .map((item) => (item && typeof item === "object" ? (item as { name?: string }).name : undefined))
+    .filter((name): name is string => Boolean(name))
+    .slice(0, 12);
+}
+
+function plain(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const text = decodeText(value.replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim();
+  return text || undefined;
+}
+
+export async function getTitleDetail(apiBase: string, id: number, token: string) {
+  const post = await fetchPost(apiBase, id, token);
+  if (!post?.id) return null;
+  const raw = post as BamabinPost & Record<string, unknown>;
+  const rating = Number.parseFloat(String(raw.imdb_rate ?? ""));
+  const votes = asNumber(raw.imdb_votes);
+  const minutes = asNumber(raw.time);
+  const runtime = minutes && minutes > 0 ? `${Math.max(1, Math.round(minutes > 400 ? minutes / 60 : minutes))} min` : undefined;
+  const likes = raw.like_info as { like_percent?: number } | undefined;
+  const season = asNumber(raw.watch_season_id);
+  const episode = asNumber(raw.watch_episode_id);
+  return {
+    id: post.id,
+    kind: asKind(typeof raw.type === "string" ? raw.type : undefined),
+    title: cleanCatalogTitle(post.title || post.fa_title || "Untitled"),
+    faTitle: post.fa_title || undefined,
+    year: post.years?.[0],
+    posterUrl: typeof raw.thumbnail === "string" ? raw.thumbnail : undefined,
+    backdropUrl: typeof raw.bg_thumbnail === "string" ? raw.bg_thumbnail : undefined,
+    overview: plain(raw.en_summary),
+    overviewFa: plain(raw.summary),
+    imdbId: post.imdb_id || undefined,
+    imdbRating: Number.isFinite(rating) && rating > 0 ? rating : undefined,
+    imdbVotes: votes,
+    rotten: plain(raw.rotten_tomatometer),
+    metacritic: plain(raw.metacritic),
+    runtime,
+    age: plain(raw.age_rate),
+    statusText: plain(raw.status),
+    updateText: plain(raw.update_text),
+    countries: namesOf(raw.countries),
+    languages: namesOf(raw.languages),
+    networks: namesOf(raw.networks),
+    cast: namesOf(raw.agents),
+    likePercent: likes?.like_percent,
+    pageUrl: publicPageUrl(typeof raw.link === "string" ? raw.link : undefined),
+    season: season && season > 0 ? season : undefined,
+    episode: episode && episode > 0 ? episode : undefined,
+    seasons: seasonsFrom(raw.series_dlbox),
+  };
+}
+
+function seasonsFrom(value: unknown): { season: number; episodes: number[] }[] {
+  if (!Array.isArray(value)) return [];
+  const seasons: { season: number; episodes: number[] }[] = [];
+  for (const season of value) {
+    if (!season || typeof season !== "object") continue;
+    const record = season as { name?: unknown; items?: unknown };
+    const seasonNo = asNumber(record.name);
+    if (!seasonNo || seasonNo <= 0 || !record.items || typeof record.items !== "object") continue;
+    let episodes: number[] = [];
+    for (const group of Object.values(record.items as Record<string, unknown>)) {
+      if (!Array.isArray(group)) continue;
+      for (const pack of group) {
+        if (!pack || typeof pack !== "object") continue;
+        const list = (pack as { episodes?: unknown }).episodes;
+        if (!Array.isArray(list)) continue;
+        const numbers = list
+          .map((episode) => (episode && typeof episode === "object" ? asNumber((episode as { name?: unknown }).name) : undefined))
+          .filter((episode): episode is number => episode != null && episode > 0);
+        if (numbers.length > episodes.length) episodes = numbers;
+      }
+    }
+    if (episodes.length) seasons.push({ season: seasonNo, episodes });
+  }
+  return seasons;
 }
 
 export async function syncBamabinLibrary(options: {
@@ -168,17 +545,30 @@ export async function syncBamabinLibrary(options: {
   dbPath: string;
 }): Promise<{ items: LibraryItem[]; missing: number[] }> {
   const local = await readLocalWatches(options.dbPath);
+  const remote = await fetchRemoteWatches(options.apiBase, options.token);
   const now = new Date().toISOString();
+  const byId = new Map<number, { local?: LocalWatch; remote?: RemoteWatch }>();
+  for (const watch of local) byId.set(watch.id, { local: watch });
+  for (const watch of remote) {
+    const row = byId.get(watch.id) ?? {};
+    row.remote = watch;
+    byId.set(watch.id, row);
+  }
+
   const items: LibraryItem[] = [];
   const missing: number[] = [];
-
-  for (const watch of local) {
-    const post = await fetchPost(options.apiBase, watch.id, options.token);
+  for (const [id, row] of byId) {
+    const post = await fetchPost(options.apiBase, id, options.token);
     if (!post) {
-      missing.push(watch.id);
+      missing.push(id);
       continue;
     }
-    items.push(toItem(post, watch, now));
+    const item = toItem(post, row.local, now);
+    if (row.remote?.season) item.season = row.remote.season;
+    if (row.remote?.episode) item.episode = row.remote.episode;
+    if (!row.local && row.remote?.queued && !row.remote.season) item.status = "queue";
+    if (!row.local && row.remote?.watched) item.status = "watched";
+    items.push(item);
   }
 
   return { items, missing };

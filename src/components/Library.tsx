@@ -1,519 +1,1515 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { posterProxy } from "@/lib/media";
-import type { LibraryItem, SearchHit, WatchStatus } from "@/lib/types";
+import type {
+	LibraryItem,
+	SearchHit,
+	TitleDetail,
+	WatchStatus,
+} from "@/lib/types";
 
-const FILTERS: { id: WatchStatus | "all"; label: string }[] = [
-  { id: "watching", label: "Watching" },
-  { id: "queue", label: "Queue" },
-  { id: "watched", label: "Watched" },
-  { id: "all", label: "All" },
+type ShelfFilter = WatchStatus | "all" | "favorites";
+
+const STATUS_COLOR: Record<WatchStatus, string> = {
+	queue: "#64748b",
+	watching: "#1d4ed8",
+	paused: "#c2410c",
+	watched: "#15803d",
+};
+
+const STATUS_LABEL: Record<WatchStatus, string> = {
+	queue: "Not watched",
+	watching: "Watching",
+	paused: "Paused",
+	watched: "Watched",
+};
+
+const FILTERS: { id: ShelfFilter; label: string }[] = [
+	{ id: "watching", label: "Watching" },
+	{ id: "paused", label: "Paused" },
+	{ id: "favorites", label: "Favorites" },
+	{ id: "queue", label: "Not watched" },
+	{ id: "watched", label: "Watched" },
+	{ id: "all", label: "All" },
 ];
 
 type KindFilter = "all" | "movie" | "series";
 
+type ShelvesResponse = {
+	items?: LibraryItem[];
+	limited?: boolean;
+	devices?: string[];
+	favoriteIds?: number[];
+	notWatchedIds?: number[];
+};
+
 function formatWhen(value?: string) {
-  if (!value) return null;
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return null;
-  return new Intl.DateTimeFormat("en", { month: "short", day: "numeric", year: "numeric" }).format(date);
+	if (!value) return null;
+	const date = new Date(value);
+	if (Number.isNaN(date.getTime())) return null;
+	return new Intl.DateTimeFormat("en", {
+		month: "short",
+		day: "numeric",
+		year: "numeric",
+	}).format(date);
 }
 
-function progressLabel(item: LibraryItem) {
-  const place =
-    item.kind === "series" && item.episode != null && (item.season || item.episode)
-      ? item.season
-        ? `S${item.season} E${item.episode}`
-        : `E${item.episode}`
-      : null;
-  const percent =
-    item.progressPercent != null && item.progressPercent < 100 ? `${item.progressPercent}%` : null;
-  const label = [place, percent].filter(Boolean).join(" · ");
-  return label || null;
+function currentEpisode(item: LibraryItem) {
+	if (item.status !== "watching") return undefined;
+	return item.episodes?.find((episode) => episode.state === "viewing");
 }
 
-export function Library({ initialItems }: { initialItems: LibraryItem[] }) {
-  const [items, setItems] = useState(initialItems);
-  const [status, setStatus] = useState<WatchStatus | "all">("watching");
-  const [kind, setKind] = useState<KindFilter>("all");
-  const [query, setQuery] = useState("");
-  const [hits, setHits] = useState<SearchHit[]>([]);
-  const [searching, setSearching] = useState(false);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
-
-  const selected = items.find((item) => item.id === selectedId) ?? null;
-
-  useEffect(() => {
-    const q = query.trim();
-    if (q.length < 2) {
-      setHits([]);
-      setSearching(false);
-      return;
-    }
-    setSearching(true);
-    let cancelled = false;
-    const handle = setTimeout(() => {
-      fetch(`/api/search?q=${encodeURIComponent(q)}`)
-        .then((res) => res.json())
-        .then((body: { results?: SearchHit[] }) => {
-          if (!cancelled) setHits(body.results ?? []);
-        })
-        .catch(() => {
-          if (!cancelled) setHits([]);
-        })
-        .finally(() => {
-          if (!cancelled) setSearching(false);
-        });
-    }, 280);
-    return () => {
-      cancelled = true;
-      clearTimeout(handle);
-    };
-  }, [query]);
-
-  const counts = useMemo(() => {
-    const base = { all: items.length, queue: 0, watching: 0, watched: 0 };
-    for (const item of items) base[item.status] += 1;
-    return base;
-  }, [items]);
-
-  const visible = items.filter((item) => {
-    if (status !== "all" && item.status !== status) return false;
-    if (kind !== "all" && item.kind !== kind) return false;
-    return true;
-  });
-
-  async function addHit(hit: SearchHit, nextStatus: WatchStatus) {
-    const item: LibraryItem = {
-      id: hit.bamabinId ? `bamabin:${hit.bamabinId}` : hit.key,
-      kind: hit.kind,
-      title: hit.title,
-      faTitle: hit.faTitle,
-      year: hit.year,
-      posterUrl: hit.posterUrl,
-      overview: hit.overview,
-      imdbId: hit.imdbId,
-      imdbRating: hit.imdbRating,
-      tmdbId: hit.tmdbId,
-      bamabinId: hit.bamabinId,
-      pageUrl: hit.pageUrl,
-      status: nextStatus,
-      updatedAt: new Date().toISOString(),
-    };
-    const response = await fetch("/api/library", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ item }),
-    });
-    const body = (await response.json()) as { items?: LibraryItem[] };
-    if (body.items) setItems(body.items);
-    setQuery("");
-    setHits([]);
-    setStatus(nextStatus);
-  }
-
-  async function update(id: string, patch: Partial<LibraryItem>) {
-    const response = await fetch("/api/library", {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id, patch }),
-    });
-    const body = (await response.json()) as { items?: LibraryItem[] };
-    if (body.items) setItems(body.items);
-  }
-
-  async function sync(path: string, label: string) {
-    setBusy(label);
-    setNotice(null);
-    try {
-      const response = await fetch(path, { method: "POST" });
-      const body = (await response.json()) as {
-        items?: LibraryItem[];
-        error?: string;
-        synced?: number;
-        added?: number;
-        linked?: number;
-        unresolved?: number;
-      };
-      if (!response.ok) {
-        setNotice(body.error || "Sync failed");
-        return;
-      }
-      if (body.items) setItems(body.items);
-      if (path.includes("bamabin")) {
-        const unresolved = body.unresolved ? ` · ${body.unresolved} could not be matched` : "";
-        setNotice(`Brought in ${body.synced ?? 0} from Bamabin${unresolved}`);
-        setStatus("all");
-      } else {
-        setNotice(`Fun Mun: ${body.added ?? 0} new, ${body.linked ?? 0} already here`);
-      }
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  return (
-    <main className="mx-auto min-h-screen max-w-6xl px-5 pb-24 pt-8 sm:px-8">
-      <header className="flex flex-col gap-8 border-b border-[var(--line)] pb-8 sm:flex-row sm:items-end sm:justify-between">
-        <div>
-          <p className="text-[11px] uppercase tracking-[0.28em] text-[var(--muted)]">Stub</p>
-          <h1 className="serif mt-2 text-5xl font-normal tracking-tight sm:text-6xl">What you watched</h1>
-        </div>
-        <div className="flex flex-wrap gap-2">
-          <button
-            type="button"
-            onClick={() => sync("/api/sync/bamabin", "bamabin")}
-            disabled={busy != null}
-            className="rounded-full bg-[var(--ink)] px-4 py-2 text-sm text-white disabled:opacity-50"
-          >
-            {busy === "bamabin" ? "Syncing…" : "Sync Bamabin"}
-          </button>
-          <button
-            type="button"
-            onClick={() => sync("/api/sync/funmun", "funmun")}
-            disabled={busy != null}
-            className="rounded-full border border-[var(--line)] px-4 py-2 text-sm disabled:opacity-50"
-          >
-            {busy === "funmun" ? "Syncing…" : "Fun Mun"}
-          </button>
-          <button
-            type="button"
-            onClick={() => setSettingsOpen(true)}
-            className="rounded-full border border-[var(--line)] px-4 py-2 text-sm"
-          >
-            Settings
-          </button>
-        </div>
-      </header>
-
-      {notice ? <p className="mt-4 text-sm text-[var(--muted)]">{notice}</p> : null}
-
-      <div className="mt-8 flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
-        <div className="flex flex-wrap gap-x-5 gap-y-2">
-          {FILTERS.map((filter) => (
-            <button
-              key={filter.id}
-              type="button"
-              onClick={() => setStatus(filter.id)}
-              className={`text-sm ${status === filter.id ? "text-[var(--ink)]" : "text-[var(--muted)]"}`}
-            >
-              <span className={status === filter.id ? "border-b border-[var(--ink)] pb-0.5" : ""}>
-                {filter.label}
-              </span>
-              <span className="ml-1.5 tabular-nums text-[var(--muted)]">{counts[filter.id]}</span>
-            </button>
-          ))}
-        </div>
-        <div className="flex gap-2 text-sm">
-          {(["all", "movie", "series"] as const).map((value) => (
-            <button
-              key={value}
-              type="button"
-              onClick={() => setKind(value)}
-              className={`rounded-full px-3 py-1 ${kind === value ? "bg-[var(--soft)]" : "text-[var(--muted)]"}`}
-            >
-              {value === "all" ? "Both" : value === "movie" ? "Films" : "Series"}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      <div className="relative mt-6">
-        <label className="sr-only" htmlFor="search">
-          Search films and series
-        </label>
-        <input
-          id="search"
-          value={query}
-          onChange={(event) => setQuery(event.target.value)}
-          placeholder="Add a film or series"
-          className="w-full border-b border-[var(--line)] bg-transparent py-3 text-lg outline-none placeholder:text-[#c4c4c4]"
-        />
-        {query.trim().length >= 2 ? (
-          <div className="absolute z-20 mt-2 w-full overflow-hidden rounded-2xl border border-[var(--line)] bg-white shadow-[var(--shadow)]">
-            {searching && hits.length === 0 ? (
-              <p className="px-4 py-3 text-sm text-[var(--muted)]">Looking…</p>
-            ) : null}
-            {!searching && hits.length === 0 ? (
-              <p className="px-4 py-3 text-sm text-[var(--muted)]">Nothing matched.</p>
-            ) : null}
-            {hits.map((hit) => {
-              const owned = items.some((item) => item.id === (hit.bamabinId ? `bamabin:${hit.bamabinId}` : hit.key));
-              return (
-                <div key={hit.key} className="flex items-center gap-3 border-t border-[var(--line)] px-3 py-2 first:border-t-0">
-                  <Poster url={hit.posterUrl} title={hit.title} className="h-14 w-10" />
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate text-sm">{hit.title}</p>
-                    <p className="truncate text-xs text-[var(--muted)]">
-                      {hit.kind === "movie" ? "Film" : "Series"}
-                      {hit.year ? ` · ${hit.year}` : ""}
-                      {hit.faTitle ? ` · ${hit.faTitle}` : ""}
-                      {hit.imdbRating ? ` · ${hit.imdbRating}` : ""}
-                    </p>
-                  </div>
-                  {owned ? (
-                    <span className="text-xs text-[var(--muted)]">In library</span>
-                  ) : (
-                    <div className="flex gap-1">
-                      <button type="button" className="rounded-full bg-[var(--soft)] px-3 py-1 text-xs" onClick={() => addHit(hit, "queue")}>
-                        Queue
-                      </button>
-                      <button type="button" className="rounded-full bg-[var(--ink)] px-3 py-1 text-xs text-white" onClick={() => addHit(hit, "watching")}>
-                        Start
-                      </button>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        ) : null}
-      </div>
-
-      {visible.length === 0 ? (
-        <section className="mt-20 max-w-md">
-          <p className="serif text-3xl">Nothing in this shelf yet.</p>
-          <p className="mt-3 text-sm leading-6 text-[var(--muted)]">
-            Sync Bamabin to pull what you already watched on this Mac, or search above and add a title.
-          </p>
-        </section>
-      ) : (
-        <ul className="mt-10 grid grid-cols-2 gap-x-4 gap-y-10 sm:grid-cols-3 lg:grid-cols-5">
-          {visible.map((item) => (
-            <li key={item.id}>
-              <button type="button" onClick={() => setSelectedId(item.id)} className="group w-full text-left">
-                <Poster url={item.posterUrl} title={item.title} className="aspect-[2/3] w-full transition duration-300 group-hover:-translate-y-1" />
-                <p className="serif mt-3 text-lg leading-tight">{item.title}</p>
-                {item.faTitle && item.faTitle !== item.title ? (
-                  <p className="fa mt-1 truncate text-sm text-[var(--muted)]" dir="rtl">
-                    {item.faTitle}
-                  </p>
-                ) : null}
-                <p className="mt-1 text-xs text-[var(--muted)]">
-                  {[item.year, progressLabel(item), item.imdbRating ? String(item.imdbRating) : null].filter(Boolean).join(" · ")}
-                </p>
-              </button>
-            </li>
-          ))}
-        </ul>
-      )}
-
-      {selected ? (
-        <Detail
-          item={selected}
-          onClose={() => setSelectedId(null)}
-          onChange={(patch) => update(selected.id, patch)}
-        />
-      ) : null}
-      {settingsOpen ? <Settings onClose={() => setSettingsOpen(false)} /> : null}
-    </main>
-  );
+function progressSpot(item: LibraryItem) {
+	if (item.status !== "watching" && item.status !== "paused") return null;
+	const marked = item.episodes?.find((episode) => episode.state === "viewing");
+	const episode = marked?.episode ?? item.episode;
+	const progress = marked?.progressPercent ?? item.progressPercent;
+	const percent = progress != null && progress < 100 ? progress : undefined;
+	if (episode == null && percent == null) return null;
+	return {
+		season: marked?.season ?? item.season,
+		episode,
+		progress: percent,
+	};
 }
 
-function Poster({ url, title, className }: { url?: string; title: string; className: string }) {
-  const src = posterProxy(url);
-  return (
-    <div className={`overflow-hidden rounded-2xl bg-[var(--soft)] ${className}`}>
-      {src ? (
-        // Posters are proxied from TMDB and Bamabin; next/image remote config is unnecessary here.
-        // eslint-disable-next-line @next/next/no-img-element
-        <img src={src} alt="" className="h-full w-full object-cover" />
-      ) : (
-        <div className="flex h-full w-full items-end p-3">
-          <span className="serif text-2xl leading-none">{title.slice(0, 1)}</span>
-        </div>
-      )}
-    </div>
-  );
+function isViewing(item: LibraryItem) {
+	if (item.status !== "watching") return false;
+	if (currentEpisode(item)) return true;
+	return item.progressPercent != null && item.progressPercent < 100;
+}
+
+function hasPersian(value: string) {
+	return /[\u0600-\u06FF]/.test(value);
+}
+
+function Fa({
+	children,
+	className = "",
+}: { children: string; className?: string }) {
+	return (
+		<span className={`fa ${className}`} dir="rtl" lang="fa">
+			{children}
+		</span>
+	);
+}
+
+export function Library({
+	initialItems,
+	loggedIn: initialLoggedIn,
+	username: initialUsername,
+}: {
+	initialItems: LibraryItem[];
+	loggedIn: boolean;
+	username: string;
+}) {
+	const [loggedIn, setLoggedIn] = useState(initialLoggedIn);
+	const [username, setUsername] = useState(initialUsername);
+	const [items, setItems] = useState(initialItems);
+	const [status, setStatus] = useState<ShelfFilter>("watching");
+	const [kind, setKind] = useState<KindFilter>("all");
+	const [query, setQuery] = useState("");
+	const [debouncedQuery, setDebouncedQuery] = useState("");
+	const [selectedId, setSelectedId] = useState<string | null>(null);
+	const [settingsOpen, setSettingsOpen] = useState(false);
+	const [notice, setNotice] = useState<string | null>(null);
+	const [busy, setBusy] = useState<string | null>(null);
+	const [accountLimited, setAccountLimited] = useState(false);
+	const [devices, setDevices] = useState<string[]>([]);
+	const [favoriteIds, setFavoriteIds] = useState<number[] | null>(null);
+	const [notWatchedIds, setNotWatchedIds] = useState<number[] | null>(null);
+	const queryClient = useQueryClient();
+
+	const selected = items.find((item) => item.id === selectedId) ?? null;
+
+	useEffect(() => {
+		const q = query.trim();
+		if (q.length < 2) {
+			setDebouncedQuery("");
+			return;
+		}
+		const handle = setTimeout(() => setDebouncedQuery(q), 280);
+		return () => clearTimeout(handle);
+	}, [query]);
+
+	const searchQuery = useQuery({
+		queryKey: ["search", debouncedQuery],
+		enabled: debouncedQuery.length >= 2,
+		staleTime: 10 * 60_000,
+		queryFn: async () => {
+			const response = await fetch(
+				`/api/search?q=${encodeURIComponent(debouncedQuery)}`,
+			);
+			const body = (await response.json()) as { results?: SearchHit[] };
+			return body.results ?? [];
+		},
+	});
+
+	const shelvesQuery = useQuery({
+		queryKey: ["shelves"],
+		enabled: loggedIn,
+		staleTime: 2 * 60_000,
+		queryFn: async () => {
+			const response = await fetch("/api/shelves");
+			return (await response.json()) as ShelvesResponse;
+		},
+	});
+
+	const trimmedQuery = query.trim();
+	const hits = trimmedQuery.length >= 2 ? (searchQuery.data ?? []) : [];
+	const searching =
+		trimmedQuery.length >= 2 &&
+		(trimmedQuery !== debouncedQuery ||
+			(searchQuery.isFetching && searchQuery.data === undefined));
+	const loadingShelves = shelvesQuery.isLoading;
+
+	useEffect(() => {
+		const body = shelvesQuery.data;
+		if (!body) return;
+		if (body.items) setItems(body.items);
+		setAccountLimited(Boolean(body.limited));
+		setDevices(body.devices ?? []);
+		setFavoriteIds(body.limited ? null : (body.favoriteIds ?? []));
+		setNotWatchedIds(body.limited ? null : (body.notWatchedIds ?? []));
+	}, [shelvesQuery.data]);
+
+	function rememberLibrary(next: LibraryItem[], nextFavoriteIds?: number[]) {
+		setItems(next);
+		if (nextFavoriteIds) setFavoriteIds(nextFavoriteIds);
+		queryClient.setQueryData<ShelvesResponse>(["shelves"], (current) =>
+			current
+				? {
+						...current,
+						items: next,
+						...(nextFavoriteIds ? { favoriteIds: nextFavoriteIds } : {}),
+					}
+				: current,
+		);
+	}
+
+	function isFavorite(item: LibraryItem) {
+		if (item.favorite) return true;
+		return favoriteIds?.includes(item.bamabinId ?? -1) ?? false;
+	}
+
+	function isNotWatched(item: LibraryItem) {
+		if (notWatchedIds) return notWatchedIds.includes(item.bamabinId ?? -1);
+		return !loadingShelves && item.status === "queue";
+	}
+
+	function onShelf(item: LibraryItem, shelf: ShelfFilter) {
+		if (shelf === "watching")
+			return isViewing(item) || item.status === "watching";
+		if (shelf === "paused") return item.status === "paused";
+		if (shelf === "favorites") return isFavorite(item);
+		if (shelf === "queue") return isNotWatched(item);
+		if (shelf === "watched") return item.status === "watched";
+		return true;
+	}
+
+	const counts = useMemo(() => {
+		const unique = new Map<string, LibraryItem>();
+		for (const item of items)
+			unique.set(item.bamabinId ? `bamabin:${item.bamabinId}` : item.id, item);
+		const library = [...unique.values()];
+		return {
+			all: library.length,
+			watching: library.filter(
+				(item) => isViewing(item) || item.status === "watching",
+			).length,
+			paused: library.filter((item) => item.status === "paused").length,
+			favorites: library.filter(
+				(item) =>
+					item.favorite ||
+					(favoriteIds?.includes(item.bamabinId ?? -1) ?? false),
+			).length,
+			queue: library.filter((item) =>
+				notWatchedIds
+					? notWatchedIds.includes(item.bamabinId ?? -1)
+					: item.status === "queue",
+			).length,
+			watched: library.filter((item) => item.status === "watched").length,
+		};
+	}, [items, favoriteIds, notWatchedIds]);
+
+	const visible = useMemo(() => {
+		const unique = new Map<string, LibraryItem>();
+		for (const item of items) {
+			if (kind !== "all" && item.kind !== kind) continue;
+			if (!onShelf(item, status)) continue;
+			unique.set(item.bamabinId ? `bamabin:${item.bamabinId}` : item.id, item);
+		}
+		return [...unique.values()];
+	}, [items, kind, status, favoriteIds, notWatchedIds, loadingShelves]);
+
+	async function addHit(hit: SearchHit, nextStatus: WatchStatus) {
+		setBusy(`add:${hit.key}`);
+		try {
+			const item: LibraryItem = {
+				id: hit.bamabinId ? `bamabin:${hit.bamabinId}` : hit.key,
+				kind: hit.kind,
+				title: hit.title,
+				faTitle: hit.faTitle,
+				year: hit.year,
+				posterUrl: hit.posterUrl,
+				overview: hit.overview,
+				imdbId: hit.imdbId,
+				imdbRating: hit.imdbRating,
+				tmdbId: hit.tmdbId,
+				bamabinId: hit.bamabinId,
+				pageUrl: hit.pageUrl,
+				status: nextStatus,
+				updatedAt: new Date().toISOString(),
+			};
+			const response = await fetch("/api/library", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ item }),
+			});
+			const body = (await response.json()) as { items?: LibraryItem[] };
+			if (body.items) rememberLibrary(body.items);
+			setQuery("");
+			setDebouncedQuery("");
+			setStatus(nextStatus);
+		} finally {
+			setBusy(null);
+		}
+	}
+
+	async function update(id: string, patch: Partial<LibraryItem>) {
+		setBusy(`save:${id}`);
+		setNotice(null);
+		try {
+			const response = await fetch("/api/library", {
+				method: "PATCH",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ id, patch }),
+			});
+			const body = (await response.json()) as {
+				items?: LibraryItem[];
+				item?: LibraryItem;
+				error?: string;
+			};
+			if (!response.ok) {
+				setNotice(body.error || "Could not save that change.");
+				return;
+			}
+			if (!body.items) return;
+			let nextFavoriteIds: number[] | undefined;
+			if (typeof patch.favorite === "boolean" && body.item?.bamabinId != null) {
+				const bamabinId = body.item.bamabinId;
+				const current = favoriteIds ?? [];
+				nextFavoriteIds = patch.favorite
+					? current.includes(bamabinId)
+						? current
+						: [...current, bamabinId]
+					: current.filter((value) => value !== bamabinId);
+			}
+			rememberLibrary(body.items, nextFavoriteIds);
+		} finally {
+			setBusy(null);
+		}
+	}
+
+	async function logout() {
+		setBusy("logout");
+		await fetch("/api/auth/logout", { method: "POST" });
+		queryClient.clear();
+		setLoggedIn(false);
+		setUsername("");
+		setBusy(null);
+	}
+
+	if (!loggedIn) {
+		return (
+			<Login
+				onSuccess={(name) => {
+					setUsername(name);
+					setLoggedIn(true);
+					setSettingsOpen(false);
+				}}
+			/>
+		);
+	}
+
+	if (settingsOpen) {
+		return (
+			<Settings
+				username={username}
+				busy={busy}
+				onBack={() => setSettingsOpen(false)}
+				onLogout={logout}
+			/>
+		);
+	}
+
+	return (
+		<main className="mx-auto min-h-screen max-w-lg px-4 pb-16">
+			<header className="sticky top-0 z-20 -mx-4 border-b border-[var(--line)] bg-white/95 px-4 pt-4 backdrop-blur">
+				<div className="flex items-center justify-between gap-3">
+					<p className="text-[10px] uppercase tracking-[0.22em] text-[var(--muted)]">
+						Stub
+					</p>
+					<button
+						type="button"
+						aria-label="Settings"
+						onClick={() => setSettingsOpen(true)}
+						className="rounded-lg p-2 text-[var(--ink)]"
+					>
+						<GearIcon />
+					</button>
+				</div>
+				<h1 className="serif mt-2 text-[1.7rem] leading-none">
+					What you watched
+				</h1>
+
+				<div className="mt-4 flex justify-between">
+					{FILTERS.map((filter) => (
+						<button
+							key={filter.id}
+							type="button"
+							title={filter.label}
+							aria-label={`${filter.label}, ${counts[filter.id]}`}
+							onClick={() => setStatus(filter.id)}
+							className={`flex items-center gap-1 border-b-2 pb-2.5 text-sm ${status === filter.id ? "border-[var(--ink)] text-[var(--ink)]" : "border-transparent text-[var(--muted)]"}`}
+						>
+							<ShelfIcon id={filter.id} />
+							<span className="tabular-nums">{counts[filter.id]}</span>
+						</button>
+					))}
+				</div>
+			</header>
+
+			{notice ? (
+				<p className="mt-3 text-sm text-[var(--muted)]">{notice}</p>
+			) : null}
+			{busy ? (
+				<div className="mt-3 h-0.5 w-full animate-pulse bg-[var(--ink)]" />
+			) : null}
+
+			<div className="mt-3 grid grid-cols-3 rounded-lg bg-[var(--soft)] p-1 text-sm">
+				{(["all", "movie", "series"] as const).map((value) => (
+					<button
+						key={value}
+						type="button"
+						onClick={() => setKind(value)}
+						className={`rounded-md py-1.5 ${kind === value ? "bg-white text-[var(--ink)] shadow-sm" : "text-[var(--muted)]"}`}
+					>
+						{value === "all" ? "Both" : value === "movie" ? "Films" : "Series"}
+					</button>
+				))}
+			</div>
+
+			<div className="relative mt-3">
+				<label className="sr-only" htmlFor="search">
+					Search films and series
+				</label>
+				<input
+					id="search"
+					value={query}
+					onChange={(event) => setQuery(event.target.value)}
+					placeholder="Add a film or series"
+					className="w-full rounded-lg border border-[var(--line)] bg-[var(--soft)] px-3 py-2.5 text-base outline-none placeholder:text-[#b0b0b0]"
+				/>
+				{query.trim().length >= 2 ? (
+					<div className="absolute z-20 mt-2 w-full overflow-hidden rounded-2xl border border-[var(--line)] bg-white shadow-[var(--shadow)]">
+						{searching && hits.length === 0 ? (
+							<p className="px-4 py-3 text-sm text-[var(--muted)]">Looking…</p>
+						) : null}
+						{!searching && hits.length === 0 ? (
+							<p className="px-4 py-3 text-sm text-[var(--muted)]">
+								Nothing matched.
+							</p>
+						) : null}
+						{hits.map((hit) => {
+							const owned = items.some(
+								(item) =>
+									item.id ===
+									(hit.bamabinId ? `bamabin:${hit.bamabinId}` : hit.key),
+							);
+							return (
+								<div
+									key={hit.key}
+									className="flex items-center gap-3 border-t border-[var(--line)] px-3 py-2 first:border-t-0"
+								>
+									<Poster
+										url={hit.posterUrl}
+										title={hit.title}
+										className="h-14 w-10"
+									/>
+									<div className="min-w-0 flex-1">
+										<p
+											className={`truncate text-sm ${hasPersian(hit.title) ? "fa" : ""}`}
+											dir={hasPersian(hit.title) ? "rtl" : undefined}
+											lang={hasPersian(hit.title) ? "fa" : undefined}
+										>
+											{hit.title}
+										</p>
+										<p className="truncate text-xs text-[var(--muted)]">
+											{hit.kind === "movie" ? "Film" : "Series"}
+											{hit.year ? ` · ${hit.year}` : ""}
+											{hit.faTitle ? (
+												<>
+													{" · "}
+													<Fa>{hit.faTitle}</Fa>
+												</>
+											) : null}
+											{hit.imdbRating ? ` · ${hit.imdbRating}` : ""}
+										</p>
+									</div>
+									{owned ? (
+										<span className="text-xs text-[var(--muted)]">
+											In library
+										</span>
+									) : (
+										<div className="flex gap-1">
+											<button
+												type="button"
+												disabled={busy != null}
+												className="rounded-full bg-[var(--soft)] px-3 py-1 text-xs disabled:opacity-50"
+												onClick={() => addHit(hit, "queue")}
+											>
+												{busy === `add:${hit.key}` ? "…" : "Queue"}
+											</button>
+											<button
+												type="button"
+												disabled={busy != null}
+												className="rounded-full bg-[var(--ink)] px-3 py-1 text-xs text-white disabled:opacity-50"
+												onClick={() => addHit(hit, "watching")}
+											>
+												{busy === `add:${hit.key}` ? "…" : "Start"}
+											</button>
+										</div>
+									)}
+								</div>
+							);
+						})}
+					</div>
+				) : null}
+			</div>
+
+			{loadingShelves && visible.length === 0 ? (
+				<p className="mt-10 text-sm text-[var(--muted)]">Loading…</p>
+			) : null}
+			{!loadingShelves && visible.length === 0 ? (
+				<section className="mt-20 max-w-md">
+					<p className="serif text-3xl">Nothing in this shelf yet.</p>
+					<p className="mt-3 text-sm leading-6 text-[var(--muted)]">
+						{accountLimited && (status === "favorites" || status === "queue")
+							? "Bamabin blocked this list because the account is at its device limit."
+							: status === "paused"
+								? "Nothing is set aside. Open a title you started and mark it paused."
+								: "Search above and add a title. Favorites and the not-watched list are read from Bamabin."}
+					</p>
+					{accountLimited && devices.length ? (
+						<p className="mt-3 text-sm leading-6 text-[var(--muted)]">
+							Signed-in devices: {devices.join(", ")}. Remove one in Bamabin,
+							then log in here again.
+						</p>
+					) : null}
+				</section>
+			) : null}
+			{visible.length ? (
+				<ul className="mt-2 divide-y divide-[var(--line)]">
+					{visible.map((item) => {
+						const spot = progressSpot(item);
+						const percent = spot?.progress ?? null;
+						const place =
+							spot?.episode != null
+								? spot.season
+									? `S${spot.season} E${spot.episode}`
+									: `E${spot.episode}`
+								: null;
+						const year =
+							item.year && !item.title.trim().endsWith(String(item.year))
+								? String(item.year)
+								: null;
+						return (
+							<li key={item.id}>
+								<button
+									type="button"
+									onClick={() => setSelectedId(item.id)}
+									className="flex w-full items-center gap-3 py-2.5 text-left"
+								>
+									<Poster
+										url={item.posterUrl}
+										title={item.title}
+										className="h-[4.25rem] w-11 shrink-0"
+									/>
+									<span className="min-w-0 flex-1">
+										<span
+											className={`${hasPersian(item.title) ? "fa" : "serif"} block truncate text-xl leading-tight`}
+											dir={hasPersian(item.title) ? "rtl" : undefined}
+											lang={hasPersian(item.title) ? "fa" : undefined}
+										>
+											{item.title}
+										</span>
+										{place || (item.faTitle && item.faTitle !== item.title) ? (
+											<span className="mt-0.5 block truncate text-sm text-[var(--muted)]">
+												{place}
+												{place && item.faTitle && item.faTitle !== item.title
+													? " · "
+													: null}
+												{item.faTitle && item.faTitle !== item.title ? (
+													<Fa>{item.faTitle}</Fa>
+												) : null}
+											</span>
+										) : null}
+									</span>
+									<span className="shrink-0 text-sm tabular-nums text-[var(--muted)]">
+										{percent != null ? `${percent}%` : year}
+									</span>
+								</button>
+							</li>
+						);
+					})}
+				</ul>
+			) : null}
+
+			{selected ? (
+				<Detail
+					item={{ ...selected, favorite: isFavorite(selected) }}
+					saving={busy === `save:${selected.id}`}
+					onClose={() => setSelectedId(null)}
+					onChange={(patch) => update(selected.id, patch)}
+				/>
+			) : null}
+		</main>
+	);
+}
+
+function watchStatusPatch(
+	item: LibraryItem,
+	status: WatchStatus,
+): Partial<LibraryItem> {
+	if (status === "watching" || status === "paused") return { status };
+	const episodes = (item.episodes ?? []).flatMap((episode) => {
+		if (episode.state !== "viewing") return [episode];
+		if (status === "watched")
+			return [{ ...episode, state: "watched" as const, progressPercent: 100 }];
+		return [];
+	});
+	return {
+		status,
+		episodes,
+		progressPercent: status === "watched" ? 100 : undefined,
+	};
+}
+
+function markEpisode(
+	item: LibraryItem,
+	season: number,
+	episode: number,
+): Partial<LibraryItem> {
+	const episodes = [...(item.episodes ?? [])];
+	const index = episodes.findIndex(
+		(row) => row.season === season && row.episode === episode,
+	);
+	if (episodes[index]?.state === "watched") episodes.splice(index, 1);
+	else if (index >= 0)
+		episodes[index] = {
+			season,
+			episode,
+			state: "watched",
+			progressPercent: 100,
+		};
+	else
+		episodes.push({ season, episode, state: "watched", progressPercent: 100 });
+	const viewing = episodes.find((row) => row.state === "viewing");
+	return {
+		episodes,
+		season: viewing?.season ?? season,
+		episode: viewing?.episode ?? episode,
+		progressPercent: viewing
+			? viewing.progressPercent
+			: episodes.some((row) => row.season === season && row.episode === episode)
+				? 100
+				: undefined,
+	};
+}
+
+function Poster({
+	url,
+	title,
+	className,
+}: { url?: string; title: string; className: string }) {
+	const src = posterProxy(url);
+	return (
+		<div className={`overflow-hidden rounded-md bg-[var(--soft)] ${className}`}>
+			{src ? (
+				// Posters are proxied from TMDB and Bamabin; next/image remote config is unnecessary here.
+				// eslint-disable-next-line @next/next/no-img-element
+				<img src={src} alt="" className="h-full w-full object-cover" />
+			) : (
+				<div className="flex h-full w-full items-end p-3">
+					<span className="serif text-2xl leading-none">
+						{title.slice(0, 1)}
+					</span>
+				</div>
+			)}
+		</div>
+	);
+}
+
+function PlaceCard({
+	label,
+	season,
+	episode,
+	progress,
+	color,
+}: {
+	label: string;
+	season?: number;
+	episode?: number;
+	progress?: number;
+	color: string;
+}) {
+	const percent =
+		progress == null ? null : Math.max(0, Math.min(100, Math.round(progress)));
+	const place =
+		episode != null
+			? season != null
+				? `S${season} E${episode}`
+				: `E${episode}`
+			: "Partway through";
+	return (
+		<div className="mt-4">
+			<div className="flex items-baseline justify-between gap-3 text-sm">
+				<p>
+					<span className="text-[var(--muted)]">{label}</span>
+					<span className="text-[var(--muted)]"> · </span>
+					<span className="tabular-nums">{place}</span>
+				</p>
+				{percent != null ? (
+					<p className="tabular-nums text-[var(--muted)]">{percent}%</p>
+				) : null}
+			</div>
+			{percent != null ? (
+				<div className="mt-2 h-0.5 overflow-hidden rounded-full bg-[var(--line)]">
+					<div
+						className="h-full rounded-full"
+						style={{
+							width: `${percent === 0 ? 0 : Math.max(4, percent)}%`,
+							background: color,
+						}}
+					/>
+				</div>
+			) : null}
+		</div>
+	);
 }
 
 function Detail({
-  item,
-  onClose,
-  onChange,
+	item,
+	saving,
+	onClose,
+	onChange,
 }: {
-  item: LibraryItem;
-  onClose: () => void;
-  onChange: (patch: Partial<LibraryItem>) => void;
+	item: LibraryItem;
+	saving: boolean;
+	onClose: () => void;
+	onChange: (patch: Partial<LibraryItem>) => void;
 }) {
-  const when = formatWhen(item.watchedAt);
-  return (
-    <div className="fixed inset-0 z-30 flex justify-end bg-black/20" onClick={onClose}>
-      <aside
-        className="h-full w-full max-w-md overflow-y-auto bg-white p-6 shadow-[var(--shadow)] sm:p-8"
-        onClick={(event) => event.stopPropagation()}
-      >
-        <div className="flex items-start justify-between gap-4">
-          <p className="text-[11px] uppercase tracking-[0.22em] text-[var(--muted)]">
-            {item.kind === "movie" ? "Film" : "Series"}
-          </p>
-          <button type="button" onClick={onClose} className="text-sm text-[var(--muted)]">
-            Close
-          </button>
-        </div>
-        <Poster url={item.posterUrl} title={item.title} className="mt-6 aspect-[2/3] w-40" />
-        <h2 className="serif mt-6 text-4xl leading-none">{item.title}</h2>
-        {item.faTitle && item.faTitle !== item.title ? (
-          <p className="fa mt-2 text-lg text-[var(--muted)]" dir="rtl">
-            {item.faTitle}
-          </p>
-        ) : null}
-        <p className="mt-3 text-sm text-[var(--muted)]">
-          {[item.year, item.imdbRating ? `IMDb ${item.imdbRating}` : null, when].filter(Boolean).join(" · ")}
-        </p>
-        {item.overview ? <p className="mt-5 text-sm leading-6 text-[#3a3a3a]">{item.overview}</p> : null}
+	const when = formatWhen(item.watchedAt);
+	const [open, setOpen] = useState(false);
+	const closing = useRef(false);
+	const closeTimer = useRef<number | null>(null);
+	const onCloseRef = useRef(onClose);
+	onCloseRef.current = onClose;
 
-        <div className="mt-8 flex gap-2">
-          {(["queue", "watching", "watched"] as const).map((value) => (
-            <button
-              key={value}
-              type="button"
-              onClick={() => onChange({ status: value })}
-              className={`rounded-full px-3 py-1.5 text-sm capitalize ${item.status === value ? "bg-[var(--ink)] text-white" : "bg-[var(--soft)]"}`}
-            >
-              {value}
-            </button>
-          ))}
-        </div>
+	useEffect(() => {
+		if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+			setOpen(true);
+			return;
+		}
+		const frame = requestAnimationFrame(() => {
+			requestAnimationFrame(() => setOpen(true));
+		});
+		return () => cancelAnimationFrame(frame);
+	}, []);
 
-        {item.kind === "series" ? (
-          <div className="mt-6 grid grid-cols-2 gap-3">
-            <label className="text-xs text-[var(--muted)]">
-              Season
-              <input
-                type="number"
-                min={0}
-                value={item.season ?? ""}
-                onChange={(event) => onChange({ season: Number(event.target.value) })}
-                className="mt-1 w-full rounded-xl border border-[var(--line)] px-3 py-2 text-sm text-[var(--ink)]"
-              />
-            </label>
-            <label className="text-xs text-[var(--muted)]">
-              Episode
-              <input
-                type="number"
-                min={0}
-                value={item.episode ?? ""}
-                onChange={(event) => onChange({ episode: Number(event.target.value) })}
-                className="mt-1 w-full rounded-xl border border-[var(--line)] px-3 py-2 text-sm text-[var(--ink)]"
-              />
-            </label>
-          </div>
-        ) : null}
+	useEffect(() => {
+		return () => {
+			if (closeTimer.current != null) window.clearTimeout(closeTimer.current);
+		};
+	}, []);
 
-        {item.pageUrl ? (
-          <a href={item.pageUrl} target="_blank" rel="noreferrer" className="mt-8 inline-block text-sm underline underline-offset-4">
-            Open on Bamabin
-          </a>
-        ) : null}
-        {item.imdbId ? (
-          <a
-            href={`https://www.imdb.com/title/${item.imdbId}/`}
-            target="_blank"
-            rel="noreferrer"
-            className="mt-3 block text-sm underline underline-offset-4"
-          >
-            Open on IMDb
-          </a>
-        ) : null}
-      </aside>
-    </div>
-  );
+	function requestClose() {
+		if (closing.current) return;
+		closing.current = true;
+		if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+			onCloseRef.current();
+			return;
+		}
+		setOpen(false);
+		closeTimer.current = window.setTimeout(() => onCloseRef.current(), 420);
+	}
+	const titleQuery = useQuery({
+		queryKey: ["title", item.bamabinId],
+		enabled: Boolean(item.bamabinId),
+		staleTime: 30 * 60_000,
+		queryFn: async () => {
+			const response = await fetch(`/api/title/${item.bamabinId}`);
+			const body = (await response.json()) as { detail?: TitleDetail };
+			return body.detail ?? null;
+		},
+	});
+	const detail = titleQuery.data ?? null;
+	const loadingDetail = Boolean(item.bamabinId) && titleQuery.isLoading;
+
+	useEffect(() => {
+		const scrollY = window.scrollY;
+		const { style } = document.body;
+		const previous = {
+			position: style.position,
+			top: style.top,
+			left: style.left,
+			right: style.right,
+			width: style.width,
+			overflow: style.overflow,
+		};
+		style.position = "fixed";
+		style.top = `-${scrollY}px`;
+		style.left = "0";
+		style.right = "0";
+		style.width = "100%";
+		style.overflow = "hidden";
+		return () => {
+			style.position = previous.position;
+			style.top = previous.top;
+			style.left = previous.left;
+			style.right = previous.right;
+			style.width = previous.width;
+			style.overflow = previous.overflow;
+			window.scrollTo(0, scrollY);
+		};
+	}, []);
+
+	const poster = detail?.posterUrl || item.posterUrl;
+	const backdrop = detail?.backdropUrl || poster;
+	const title = detail?.title || item.title;
+	const faTitle = detail?.faTitle || item.faTitle;
+	const activeEpisode =
+		currentEpisode(item) ??
+		(item.status === "watching" && item.episode != null
+			? {
+					season: item.season ?? 1,
+					episode: item.episode,
+					state: "viewing" as const,
+					progressPercent: item.progressPercent,
+				}
+			: undefined);
+	const pausedAt = item.status === "paused" ? progressSpot(item) : null;
+	const ratings = [
+		detail?.imdbRating != null
+			? { label: "IMDb", value: String(detail.imdbRating) }
+			: item.imdbRating != null
+				? { label: "IMDb", value: String(item.imdbRating) }
+				: null,
+		detail?.rotten ? { label: "Rotten", value: detail.rotten } : null,
+		detail?.metacritic ? { label: "Meta", value: detail.metacritic } : null,
+		detail?.likePercent != null
+			? { label: "Liked", value: `${detail.likePercent}%` }
+			: null,
+	].filter(
+		(rating): rating is { label: string; value: string } => rating != null,
+	);
+	const metaLine = [
+		detail?.year ?? item.year,
+		detail?.runtime,
+		detail?.age && detail.age !== "نامشخص" ? detail.age : null,
+		detail?.imdbVotes ? `${detail.imdbVotes.toLocaleString()} votes` : null,
+		when,
+	].filter(Boolean);
+	const overview = detail?.overview || item.overview;
+
+	return (
+		<div className="fixed inset-0 z-30 flex justify-end">
+			<div
+				className={`absolute inset-0 bg-black/45 transition-opacity duration-[380ms] ease-out motion-reduce:transition-none ${open ? "opacity-100" : "opacity-0"}`}
+				onClick={requestClose}
+			/>
+			<aside
+				className={`relative z-10 h-full w-full max-w-2xl overflow-y-auto overscroll-contain bg-white shadow-[var(--shadow)] transition-transform duration-[380ms] ease-[cubic-bezier(0.32,0.72,0,1)] motion-reduce:transition-none ${
+					open
+						? "translate-x-0 translate-y-0"
+						: "translate-y-full sm:translate-x-full sm:translate-y-0"
+				}`}
+				onClick={(event) => event.stopPropagation()}
+				onTransitionEnd={(event) => {
+					if (event.target !== event.currentTarget) return;
+					if (event.propertyName !== "translate" || !closing.current) return;
+					if (closeTimer.current != null) window.clearTimeout(closeTimer.current);
+					onCloseRef.current();
+				}}
+			>
+				<div className="relative h-56 bg-[var(--ink)] sm:h-72">
+					<Cover url={backdrop} />
+					<div className="pointer-events-none absolute inset-0 bg-[linear-gradient(to_top,white_0%,rgba(255,255,255,0.92)_14%,transparent_46%,rgba(0,0,0,0.28)_100%)]" />
+					<button
+						type="button"
+						onClick={requestClose}
+						className="absolute right-4 top-4 rounded-full bg-black/45 px-3 py-1.5 text-sm text-white backdrop-blur-sm"
+					>
+						Close
+					</button>
+				</div>
+
+				<div className="px-6 pb-12 sm:px-8">
+					<div className="flex items-end gap-4 sm:gap-5">
+						<Poster
+							url={poster}
+							title={title}
+							className="relative z-10 -mt-16 aspect-[2/3] w-28 shrink-0 shadow-[0_12px_40px_rgba(0,0,0,0.28)] ring-4 ring-white sm:-mt-24 sm:w-40"
+						/>
+						<div className="min-w-0 flex-1 pb-1">
+							<p className="text-[11px] uppercase tracking-[0.22em] text-[var(--muted)]">
+								{item.kind === "movie" ? "Film" : "Series"}
+							</p>
+							<h2
+								className={`${hasPersian(title) ? "fa" : "serif"} mt-1 text-3xl leading-[0.95] sm:text-5xl`}
+								dir={hasPersian(title) ? "rtl" : undefined}
+								lang={hasPersian(title) ? "fa" : undefined}
+							>
+								{title}
+							</h2>
+							{faTitle && faTitle !== title ? (
+								<p className="mt-2 text-left text-base text-[var(--muted)] sm:text-lg">
+									<Fa>{faTitle}</Fa>
+								</p>
+							) : null}
+						</div>
+					</div>
+
+					{metaLine.length ? (
+						<p className="mt-5 text-sm leading-6 text-[var(--muted)]">
+							{metaLine.join(" · ")}
+						</p>
+					) : null}
+					{ratings.length ? (
+						<div className="mt-3 flex flex-wrap gap-2">
+							{ratings.map((rating) => (
+								<span
+									key={rating.label}
+									className="rounded-full bg-[var(--soft)] px-2.5 py-1 text-xs"
+								>
+									<span className="text-[var(--muted)]">{rating.label}</span>{" "}
+									<span className="tabular-nums">{rating.value}</span>
+								</span>
+							))}
+						</div>
+					) : null}
+					{loadingDetail ? (
+						<p className="mt-4 text-sm text-[var(--muted)]">Loading details…</p>
+					) : null}
+					{detail?.statusText ? (
+						<p
+							className={`mt-4 text-sm ${hasPersian(detail.statusText) ? "fa" : ""}`}
+							dir={hasPersian(detail.statusText) ? "rtl" : undefined}
+							lang={hasPersian(detail.statusText) ? "fa" : undefined}
+						>
+							{detail.statusText}
+						</p>
+					) : null}
+					{detail?.updateText ? (
+						<p
+							className={`mt-2 text-sm leading-6 text-[#3a3a3a] ${hasPersian(detail.updateText) ? "fa" : ""}`}
+							dir={hasPersian(detail.updateText) ? "rtl" : undefined}
+							lang={hasPersian(detail.updateText) ? "fa" : undefined}
+						>
+							{detail.updateText}
+						</p>
+					) : null}
+
+					<div className="mt-5 flex flex-wrap items-center gap-x-4 gap-y-2 text-sm">
+						<button
+							type="button"
+							disabled={saving}
+							aria-pressed={Boolean(item.favorite)}
+							onClick={() => onChange({ favorite: !item.favorite })}
+							className={`inline-flex items-center gap-1.5 disabled:opacity-50 ${item.favorite ? "text-[#e11d48]" : "text-[var(--muted)]"}`}
+						>
+							<Heart filled={Boolean(item.favorite)} />
+							{item.favorite ? "Favorited" : "Favorite"}
+						</button>
+						<div
+							className="flex flex-wrap gap-x-4 gap-y-2"
+							role="group"
+							aria-label="Watch status"
+						>
+							{(["queue", "watching", "paused", "watched"] as const).map(
+								(value) => {
+									const selected = item.status === value;
+									const color = STATUS_COLOR[value];
+									return (
+										<button
+											key={value}
+											type="button"
+											disabled={saving}
+											aria-pressed={selected}
+											onClick={() => onChange(watchStatusPatch(item, value))}
+											className={`relative pb-1 disabled:opacity-50 ${selected ? "" : "text-[var(--muted)]"}`}
+											style={selected ? { color } : undefined}
+										>
+											{STATUS_LABEL[value]}
+											{selected ? (
+												<span
+													aria-hidden
+													className="absolute inset-x-0 bottom-0 h-0.5"
+													style={{
+														backgroundImage: `repeating-linear-gradient(-45deg, ${color} 0 1px, transparent 1px 3px)`,
+													}}
+												/>
+											) : null}
+										</button>
+									);
+								},
+							)}
+						</div>
+					</div>
+
+					{activeEpisode ? (
+						<PlaceCard
+							label="Watching now"
+							season={activeEpisode.season}
+							episode={activeEpisode.episode}
+							progress={activeEpisode.progressPercent}
+							color="#1d4ed8"
+						/>
+					) : null}
+
+					{pausedAt ? (
+						<PlaceCard
+							label="Paused at"
+							season={pausedAt.season}
+							episode={pausedAt.episode}
+							progress={pausedAt.progress}
+							color="#c2410c"
+						/>
+					) : null}
+
+					{item.kind === "series" ? (
+						<EpisodeBoard
+							item={item}
+							seasons={detail?.seasons ?? []}
+							loading={loadingDetail}
+							saving={saving}
+							onMark={(season, episode) =>
+								onChange(markEpisode(item, season, episode))
+							}
+						/>
+					) : null}
+
+					{overview ? (
+						<p className="mt-8 text-sm leading-6 text-[#3a3a3a]">{overview}</p>
+					) : null}
+					{detail?.overviewFa ? (
+						<p className="fa mt-3 text-sm leading-7 text-[#3a3a3a]" dir="rtl">
+							{detail.overviewFa}
+						</p>
+					) : null}
+
+					{detail?.countries?.length ||
+					detail?.languages?.length ||
+					detail?.networks?.length ? (
+						<div className="mt-8 grid grid-cols-2 gap-x-6 gap-y-5 sm:grid-cols-3">
+							<MetaList label="Countries" values={detail?.countries} />
+							<MetaList label="Languages" values={detail?.languages} />
+							<MetaList label="Networks" values={detail?.networks} />
+						</div>
+					) : null}
+					{detail?.cast?.length ? (
+						<div className="mt-5">
+							<MetaList label="Cast" values={detail.cast} />
+						</div>
+					) : null}
+
+					{detail?.pageUrl || item.pageUrl ? (
+						<a
+							href={detail?.pageUrl || item.pageUrl}
+							target="_blank"
+							rel="noreferrer"
+							className="mt-8 inline-block text-sm underline underline-offset-4"
+						>
+							Open on Bamabin
+						</a>
+					) : null}
+				</div>
+			</aside>
+		</div>
+	);
 }
 
-function Settings({ onClose }: { onClose: () => void }) {
-  const [form, setForm] = useState({
-    bamabinApiBase: "",
-    bamabinDbPath: "",
-    bamabinToken: "",
-    funMunUrl: "",
-    funMunToken: "",
-  });
-  const [saved, setSaved] = useState(false);
+function Cover({ url }: { url?: string }) {
+	const src = posterProxy(url);
+	const [current, setCurrent] = useState(src);
+	const [next, setNext] = useState<string | null>(null);
+	const [shown, setShown] = useState(false);
 
-  useEffect(() => {
-    fetch("/api/settings")
-      .then((res) => res.json())
-      .then((body: { settings?: typeof form }) => {
-        if (body.settings) setForm(body.settings);
-      })
-      .catch(() => undefined);
-  }, []);
+	useEffect(() => {
+		if (!src || src === current) return;
+		if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+			setCurrent(src);
+			setNext(null);
+			setShown(false);
+			return;
+		}
+		setShown(false);
+		setNext(src);
+	}, [src, current]);
 
-  async function save() {
-    setSaved(false);
-    await fetch("/api/settings", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(form),
-    });
-    setSaved(true);
-  }
-
-  return (
-    <div className="fixed inset-0 z-40 flex items-end justify-center bg-black/20 sm:items-center" onClick={onClose}>
-      <div
-        className="w-full max-w-lg rounded-t-3xl bg-white p-6 shadow-[var(--shadow)] sm:rounded-3xl sm:p-8"
-        onClick={(event) => event.stopPropagation()}
-      >
-        <div className="flex items-center justify-between">
-          <h2 className="serif text-3xl">Sync</h2>
-          <button type="button" onClick={onClose} className="text-sm text-[var(--muted)]">
-            Close
-          </button>
-        </div>
-        <p className="mt-2 text-sm leading-6 text-[var(--muted)]">
-          Bamabin uses https://bamabin.com. On this Mac, sync also reads the desktop app history. Fun Mun needs its integration token.
-        </p>
-        <div className="mt-6 space-y-4">
-          <Field label="Bamabin API" value={form.bamabinApiBase} onChange={(value) => setForm({ ...form, bamabinApiBase: value })} />
-          <Field label="Bamabin database" value={form.bamabinDbPath} onChange={(value) => setForm({ ...form, bamabinDbPath: value })} />
-          <Field
-            label="Bamabin token (optional)"
-            value={form.bamabinToken}
-            onChange={(value) => setForm({ ...form, bamabinToken: value })}
-            secret
-          />
-          <Field label="Fun Mun URL" value={form.funMunUrl} onChange={(value) => setForm({ ...form, funMunUrl: value })} />
-          <Field
-            label="Fun Mun token"
-            value={form.funMunToken}
-            onChange={(value) => setForm({ ...form, funMunToken: value })}
-            secret
-          />
-        </div>
-        <button type="button" onClick={save} className="mt-6 rounded-full bg-[var(--ink)] px-4 py-2 text-sm text-white">
-          {saved ? "Saved" : "Save"}
-        </button>
-      </div>
-    </div>
-  );
+	return (
+		<div className="absolute inset-0 overflow-hidden">
+			{current ? (
+				// eslint-disable-next-line @next/next/no-img-element
+				<img
+					src={current}
+					alt=""
+					className="absolute inset-0 h-full w-full object-cover object-[center_35%]"
+				/>
+			) : null}
+			{next ? (
+				// eslint-disable-next-line @next/next/no-img-element
+				<img
+					key={next}
+					src={next}
+					alt=""
+					onLoad={() => {
+						requestAnimationFrame(() => {
+							requestAnimationFrame(() => setShown(true));
+						});
+					}}
+					onTransitionEnd={(event) => {
+						if (event.propertyName !== "opacity" || !shown) return;
+						setCurrent(next);
+						setNext(null);
+						setShown(false);
+					}}
+					className={`absolute inset-0 h-full w-full object-cover object-[center_35%] transition-opacity duration-700 ease-out motion-reduce:transition-none ${shown ? "opacity-100" : "opacity-0"}`}
+				/>
+			) : null}
+		</div>
+	);
 }
 
-function Field({
-  label,
-  value,
-  onChange,
-  secret,
+function isBeforeActive(
+	season: number,
+	episode: number,
+	active?: { season: number; episode: number },
+) {
+	if (!active) return false;
+	return (
+		season < active.season ||
+		(season === active.season && episode < active.episode)
+	);
+}
+
+const hatchedEpisode =
+	"border border-[var(--ink)] bg-[repeating-linear-gradient(-45deg,rgba(20,20,20,0.8)_0_1px,transparent_1px_3.5px)] text-[var(--ink)]";
+
+function EpisodeBoard({
+	item,
+	seasons,
+	loading,
+	saving,
+	onMark,
 }: {
-  label: string;
-  value: string;
-  onChange: (value: string) => void;
-  secret?: boolean;
+	item: LibraryItem;
+	seasons: { season: number; episodes: number[] }[];
+	loading: boolean;
+	saving: boolean;
+	onMark: (season: number, episode: number) => void;
 }) {
-  return (
-    <label className="block text-xs text-[var(--muted)]">
-      {label}
-      <input
-        type={secret ? "password" : "text"}
-        value={value}
-        onChange={(event) => onChange(event.target.value)}
-        className="mt-1 w-full rounded-xl border border-[var(--line)] px-3 py-2 text-sm text-[var(--ink)]"
-      />
-    </label>
-  );
+	const groups = seasons.length
+		? seasons
+		: Object.entries(
+				(item.episodes ?? []).reduce<Record<number, number[]>>(
+					(groups, episode) => {
+						groups[episode.season] = [
+							...(groups[episode.season] ?? []),
+							episode.episode,
+						];
+						return groups;
+					},
+					{},
+				),
+			)
+				.map(([season, episodes]) => ({
+					season: Number(season),
+					episodes: [...episodes].sort((a, b) => a - b),
+				}))
+				.sort((a, b) => a.season - b.season);
+
+	if (loading && groups.length === 0) {
+		return (
+			<p className="mt-6 text-sm text-[var(--muted)]">Loading episodes…</p>
+		);
+	}
+	if (!groups.length) return null;
+
+	const episodeTotal = groups.reduce(
+		(sum, group) => sum + group.episodes.length,
+		0,
+	);
+	const active =
+		item.status === "watching" || item.status === "paused"
+			? (item.episodes?.find((row) => row.state === "viewing") ??
+				(item.episode != null
+					? { season: item.season ?? 1, episode: item.episode }
+					: undefined))
+			: undefined;
+	const seenIn = (season: number, episode: number) => {
+		if (active && season === active.season && episode === active.episode)
+			return false;
+		if (isBeforeActive(season, episode, active)) return true;
+		const mark = item.episodes?.find(
+			(row) => row.season === season && row.episode === episode,
+		);
+		if (item.status === "watched" && mark?.state === "viewing") return true;
+		return (
+			mark?.state === "watched" || (mark != null && mark.state !== "viewing")
+		);
+	};
+	const watchedCount = groups.reduce(
+		(sum, group) =>
+			sum +
+			group.episodes.filter((episode) => seenIn(group.season, episode)).length,
+		0,
+	);
+
+	return (
+		<div className="mt-8">
+			<div className="flex items-baseline justify-between gap-4">
+				<h3 className="text-[11px] uppercase tracking-[0.18em] text-[var(--muted)]">
+					Episodes
+				</h3>
+				<p className="text-xs tabular-nums text-[var(--muted)]">
+					{loading
+						? "Loading…"
+						: `${watchedCount} watched${episodeTotal ? ` · ${episodeTotal} total` : ""}`}
+				</p>
+			</div>
+			<div className="mt-3 flex flex-wrap gap-x-4 gap-y-2 text-xs text-[var(--muted)]">
+				<span className="inline-flex items-center gap-1.5">
+					<span className={`h-2.5 w-2.5 rounded-full ${hatchedEpisode}`} />
+					Watched
+				</span>
+				<span className="inline-flex items-center gap-1.5">
+					<span className="h-2.5 w-2.5 rounded-full border-2 border-[var(--ink)] bg-white" />
+					Watching
+				</span>
+				<span className="inline-flex items-center gap-1.5">
+					<span className="h-2.5 w-2.5 rounded-full border border-[var(--line)]" />
+					Not watched
+				</span>
+			</div>
+			<div className="mt-5 space-y-3">
+				{groups.map((group) => {
+					const seen = group.episodes.filter((episode) =>
+						seenIn(group.season, episode),
+					).length;
+					return (
+						<div key={group.season}>
+							<div className="flex items-center justify-start gap-3 border-b border-dashed border-red-500 pb-3">
+								<div>
+									<p className="text-sm">Season {group.season}</p>
+									<p className="text-xs tabular-nums text-[var(--muted)]">
+										{seen}/{group.episodes.length}
+									</p>
+								</div>
+								<div className="flex flex-1 gap-1.5">
+									{group.episodes.map((episode) => {
+										const viewing = Boolean(
+											active &&
+												group.season === active.season &&
+												episode === active.episode,
+										);
+										const earlier =
+											!viewing && isBeforeActive(group.season, episode, active);
+										const watched =
+											!viewing && !earlier && seenIn(group.season, episode);
+										return (
+											<button
+												key={episode}
+												type="button"
+												disabled={saving}
+												aria-pressed={watched || earlier || viewing}
+												onClick={() => onMark(group.season, episode)}
+												title={
+													viewing
+														? item.status === "paused"
+															? "Paused here"
+															: "Still watching"
+														: earlier
+															? "Watched"
+															: watched
+																? "Watched. Click to clear."
+																: "Mark watched"
+												}
+												className={`flex h-9 flex-1 items-center justify-center rounded-lg text-xs tabular-nums disabled:opacity-50 ${
+													viewing && item.status === "paused"
+														? "border border-dashed border-[var(--ink)] bg-white font-medium text-[var(--ink)]"
+														: viewing
+															? "border-2 border-[var(--ink)] bg-white font-medium text-[var(--ink)] shadow-[0_0_0_3px_rgba(20,20,20,0.12)]"
+															: earlier
+																? hatchedEpisode
+																: watched
+																	? "bg-[var(--ink)] text-white"
+																	: "border border-[var(--line)] text-[var(--muted)]"
+												}`}
+											>
+												{episode}
+											</button>
+										);
+									})}
+								</div>
+							</div>
+							{/* <div className="mt-2 h-1 overflow-hidden rounded-full bg-[var(--line)]">
+								<div
+									className="h-full rounded-full bg-[var(--ink)]"
+									style={{
+										width: `${group.episodes.length ? (seen / group.episodes.length) * 100 : 0}%`,
+									}}
+								/>
+							</div> */}
+						</div>
+					);
+				})}
+			</div>
+		</div>
+	);
+}
+
+function MetaList({ label, values }: { label: string; values?: string[] }) {
+	if (!values?.length) return null;
+	return (
+		<div>
+			<p className="text-[11px] uppercase tracking-[0.18em] text-[var(--muted)]">
+				{label}
+			</p>
+			<p className="mt-1 text-sm leading-6">
+				{values.map((value, index) => (
+					<span key={value}>
+						{index > 0 ? ", " : null}
+						{hasPersian(value) ? <Fa>{value}</Fa> : value}
+					</span>
+				))}
+			</p>
+		</div>
+	);
+}
+
+function Settings({
+	username,
+	busy,
+	onBack,
+	onLogout,
+}: {
+	username: string;
+	busy: string | null;
+	onBack: () => void;
+	onLogout: () => void;
+}) {
+	return (
+		<main className="mx-auto min-h-screen max-w-lg px-4 pb-16">
+			<header className="sticky top-0 z-20 -mx-4 border-b border-[var(--line)] bg-white/95 px-4 py-3 backdrop-blur">
+				<div className="flex items-center gap-2">
+					<button
+						type="button"
+						onClick={onBack}
+						className="rounded-lg px-2 py-2 text-sm text-[var(--ink)]"
+					>
+						Back
+					</button>
+					<h1 className="serif text-2xl leading-none">Settings</h1>
+				</div>
+			</header>
+
+			{busy ? (
+				<div className="mt-3 h-0.5 w-full animate-pulse bg-[var(--ink)]" />
+			) : null}
+
+			<section className="mt-6">
+				<p className="text-[10px] uppercase tracking-[0.22em] text-[var(--muted)]">
+					Account
+				</p>
+				<p className="mt-2 truncate text-base">{username}</p>
+			</section>
+
+			<div className="mt-8 flex flex-col gap-3">
+				<button
+					type="button"
+					onClick={onLogout}
+					disabled={busy != null}
+					className="rounded-lg border border-[var(--line)] px-4 py-3 text-sm disabled:opacity-50"
+				>
+					{busy === "logout" ? "Leaving…" : "Log out"}
+				</button>
+			</div>
+		</main>
+	);
+}
+
+function ShelfIcon({ id }: { id: ShelfFilter }) {
+	const props = {
+		width: 18,
+		height: 18,
+		viewBox: "0 0 24 24",
+		fill: "none",
+		"aria-hidden": true as const,
+		stroke: "currentColor",
+		strokeWidth: 1.6,
+		strokeLinecap: "round" as const,
+		strokeLinejoin: "round" as const,
+	};
+	if (id === "watching")
+		return (
+			<svg {...props}>
+				<path d="M8 6.5v11l10-5.5-10-5.5Z" />
+			</svg>
+		);
+	if (id === "paused")
+		return (
+			<svg {...props}>
+				<path d="M9 6v12" />
+				<path d="M15 6v12" />
+			</svg>
+		);
+	if (id === "favorites")
+		return (
+			<svg {...props}>
+				<path d="M12 19.5s-6.5-4.1-6.5-8.2a3.6 3.6 0 0 1 6.5-2 3.6 3.6 0 0 1 6.5 2c0 4.1-6.5 8.2-6.5 8.2Z" />
+			</svg>
+		);
+	if (id === "queue")
+		return (
+			<svg {...props}>
+				<path d="M7 4.5h10a1 1 0 0 1 1 1V20l-6-3.2L6 20V5.5a1 1 0 0 1 1-1Z" />
+			</svg>
+		);
+	if (id === "watched")
+		return (
+			<svg {...props}>
+				<path d="M5 12.5 9.2 17 19 7" />
+			</svg>
+		);
+	return (
+		<svg {...props}>
+			<path d="M4 7h16" />
+			<path d="M4 12h16" />
+			<path d="M4 17h16" />
+		</svg>
+	);
+}
+
+function Heart({ filled }: { filled: boolean }) {
+	return (
+		<svg
+			width="15"
+			height="15"
+			viewBox="0 0 24 24"
+			aria-hidden="true"
+			fill={filled ? "currentColor" : "none"}
+			stroke="currentColor"
+			strokeWidth="1.8"
+			strokeLinecap="round"
+			strokeLinejoin="round"
+		>
+			<path d="M12 20.5s-7.2-4.35-7.2-9.15C4.8 8.4 6.7 6.5 9.15 6.5c1.35 0 2.45.7 2.85 1.7.4-1 1.5-1.7 2.85-1.7 2.45 0 4.35 1.9 4.35 4.85C19.2 16.15 12 20.5 12 20.5z" />
+		</svg>
+	);
+}
+
+function GearIcon() {
+	return (
+		<svg
+			width="22"
+			height="22"
+			viewBox="0 0 24 24"
+			fill="none"
+			aria-hidden="true"
+			stroke="currentColor"
+			strokeWidth="1.6"
+			strokeLinecap="round"
+			strokeLinejoin="round"
+		>
+			<path d="M9.594 3.94c.09-.542.56-.94 1.11-.94h2.593c.55 0 1.02.398 1.11.94l.213 1.281c.063.374.313.686.645.87.074.04.147.083.22.127.325.196.72.257 1.075.124l1.217-.456a1.125 1.125 0 0 1 1.37.49l1.296 2.247a1.125 1.125 0 0 1-.26 1.431l-1.003.827c-.293.241-.438.613-.43.992a7.723 7.723 0 0 1 0 .255c-.008.378.137.75.43.991l1.004.827c.424.35.534.955.26 1.43l-1.298 2.247a1.125 1.125 0 0 1-1.369.491l-1.217-.456c-.355-.133-.75-.072-1.076.124a6.47 6.47 0 0 1-.22.128c-.331.183-.581.495-.644.869l-.213 1.281c-.09.543-.56.94-1.11.94h-2.594c-.55 0-1.019-.398-1.11-.94l-.213-1.281c-.062-.374-.312-.686-.644-.87a6.52 6.52 0 0 1-.22-.127c-.325-.196-.72-.257-1.076-.124l-1.217.456a1.125 1.125 0 0 1-1.369-.49l-1.297-2.247a1.125 1.125 0 0 1 .26-1.431l1.004-.827c.292-.24.437-.613.43-.991a6.932 6.932 0 0 1 0-.255c.007-.38-.138-.751-.43-.992l-1.004-.827a1.125 1.125 0 0 1-.26-1.43l1.297-2.247a1.125 1.125 0 0 1 1.37-.491l1.216.456c.356.133.751.072 1.076-.124.072-.044.146-.086.22-.128.332-.183.582-.495.644-.869l.214-1.28Z" />
+			<circle cx="12" cy="12" r="3" />
+		</svg>
+	);
+}
+
+function Login({ onSuccess }: { onSuccess: (username: string) => void }) {
+	const [username, setUsername] = useState("");
+	const [password, setPassword] = useState("");
+	const [error, setError] = useState<string | null>(null);
+	const [pending, setPending] = useState(false);
+
+	async function submit(event: FormEvent) {
+		event.preventDefault();
+		setPending(true);
+		setError(null);
+		try {
+			const response = await fetch("/api/auth/login", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ username, password }),
+			});
+			const body = (await response.json()) as {
+				error?: string;
+				username?: string;
+			};
+			if (!response.ok) {
+				setError(body.error || "Login failed");
+				return;
+			}
+			onSuccess(body.username || username);
+		} finally {
+			setPending(false);
+		}
+	}
+
+	return (
+		<main className="mx-auto flex min-h-screen max-w-md flex-col justify-center px-6">
+			<p className="text-[11px] uppercase tracking-[0.28em] text-[var(--muted)]">
+				Stub
+			</p>
+			<h1 className="serif mt-3 text-5xl">Sign in</h1>
+			<p className="mt-3 text-sm leading-6 text-[var(--muted)]">
+				Use the username and password from your bamabin.com account. The
+				password stays on this sign-in and is not saved.
+			</p>
+			<form onSubmit={submit} className="mt-8 space-y-4">
+				<label className="block text-xs text-[var(--muted)]">
+					Username
+					<input
+						autoComplete="username"
+						value={username}
+						onChange={(event) => setUsername(event.target.value)}
+						className="mt-1 w-full rounded-xl border border-[var(--line)] px-3 py-2 text-sm text-[var(--ink)]"
+					/>
+				</label>
+				<label className="block text-xs text-[var(--muted)]">
+					Password
+					<input
+						type="password"
+						autoComplete="current-password"
+						value={password}
+						onChange={(event) => setPassword(event.target.value)}
+						className="mt-1 w-full rounded-xl border border-[var(--line)] px-3 py-2 text-sm text-[var(--ink)]"
+					/>
+				</label>
+				{error ? <p className="text-sm text-[#9b2c2c]">{error}</p> : null}
+				<button
+					type="submit"
+					disabled={pending}
+					className="rounded-full bg-[var(--ink)] px-4 py-2 text-sm text-white disabled:opacity-50"
+				>
+					{pending ? "Signing in…" : "Sign in"}
+				</button>
+			</form>
+		</main>
+	);
 }

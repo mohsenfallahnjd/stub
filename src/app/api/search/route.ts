@@ -1,8 +1,6 @@
 import { NextResponse } from "next/server";
 import { searchBamabin } from "@/lib/bamabin";
-import { searchTmdb } from "@/lib/search";
 import { readSettings } from "@/lib/store";
-import { hasTmdbKey } from "@/lib/tmdb";
 
 export const dynamic = "force-dynamic";
 
@@ -11,14 +9,10 @@ export async function GET(request: Request) {
   if (query.length < 2) return NextResponse.json({ results: [] });
 
   const settings = await readSettings();
-  const [tmdb, bamabin] = await Promise.all([
-    hasTmdbKey() ? searchTmdb(query).catch(() => []) : Promise.resolve([]),
-    searchBamabin(settings.bamabinApiBase, query).catch(() => []),
-  ]);
-
+  const hits = await searchBamabin(settings.bamabinApiBase, query).catch(() => []);
   const needle = query.toLowerCase();
   const seen = new Set<string>();
-  const results = [...tmdb, ...bamabin].filter((hit) => {
+  const results = hits.filter((hit) => {
     const title = `${hit.title} ${hit.faTitle ?? ""}`.toLowerCase();
     if (!title.includes(needle)) return false;
     const key = `${hit.kind}:${hit.title.toLowerCase()}:${hit.year ?? ""}`;

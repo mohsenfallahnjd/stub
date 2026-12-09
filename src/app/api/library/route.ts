@@ -1,11 +1,11 @@
 import { NextResponse } from "next/server";
-import { pushFunMunStatus } from "@/lib/funmun";
+import { setSavedVideo } from "@/lib/bamabin";
 import { patchItem, readLibrary, readSettings, upsertItems } from "@/lib/store";
 import type { LibraryItem, WatchStatus } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 
-const statuses: WatchStatus[] = ["queue", "watching", "watched"];
+const statuses: WatchStatus[] = ["queue", "watching", "paused", "watched"];
 
 export async function GET() {
   const items = await readLibrary();
@@ -38,13 +38,27 @@ export async function PATCH(request: Request) {
     return NextResponse.json({ error: "Invalid status" }, { status: 400 });
   }
 
+  if (typeof body.patch.favorite === "boolean") {
+    const current = (await readLibrary()).find((item) => item.id === body.id);
+    if (!current) return NextResponse.json({ error: "Not found" }, { status: 404 });
+    if (current.bamabinId != null) {
+      const settings = await readSettings();
+      try {
+        await setSavedVideo(
+          settings.bamabinApiBase,
+          settings.bamabinToken,
+          current.bamabinId,
+          body.patch.favorite,
+        );
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "Bamabin did not update the favorite.";
+        return NextResponse.json({ error: message }, { status: 502 });
+      }
+    }
+  }
+
   const item = await patchItem(body.id, body.patch);
   if (!item) return NextResponse.json({ error: "Not found" }, { status: 404 });
-
-  const settings = await readSettings();
-  if (item.funMunId && settings.funMunToken) {
-    await pushFunMunStatus(settings.funMunUrl, settings.funMunToken, item).catch(() => undefined);
-  }
 
   const items = await readLibrary();
   return NextResponse.json({ item, items });

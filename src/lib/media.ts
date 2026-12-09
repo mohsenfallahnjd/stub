@@ -52,8 +52,9 @@ export function publicPageUrl(url: string | undefined): string | undefined {
   return undefined;
 }
 
-export function rankStatus(status: "queue" | "watching" | "watched"): number {
-  if (status === "watched") return 2;
+export function rankStatus(status: "queue" | "watching" | "paused" | "watched"): number {
+  if (status === "watched") return 3;
+  if (status === "paused") return 2;
   if (status === "watching") return 1;
   return 0;
 }
