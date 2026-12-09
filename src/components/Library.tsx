@@ -18,7 +18,7 @@ import type {
 	WatchStatus,
 } from "@/lib/types";
 
-type ShelfFilter = WatchStatus | "all" | "favorites";
+type ShelfFilter = WatchStatus | "all" | "favorites" | "unwatchedSeries";
 
 const STATUS_COLOR: Record<WatchStatus, string> = {
 	candidate: "#6e56cf",
@@ -42,6 +42,7 @@ const FILTERS: { id: ShelfFilter; label: string }[] = [
 	{ id: "paused", label: "Paused" },
 	{ id: "favorites", label: "Favorites" },
 	{ id: "queue", label: "Not watched" },
+	// { id: "unwatchedSeries", label: "Unwatched series" },
 	{ id: "watched", label: "Watched" },
 	{ id: "all", label: "All" },
 ];
@@ -84,6 +85,11 @@ function progressSpot(item: LibraryItem) {
 		episode,
 		progress: percent,
 	};
+}
+
+function onNotWatchedList(item: LibraryItem, notWatchedIds: number[] | null) {
+	if (item.status === "queue") return true;
+	return notWatchedIds?.includes(item.bamabinId ?? -1) ?? false;
 }
 
 function isViewing(item: LibraryItem) {
@@ -255,8 +261,19 @@ export function Library({
 	}
 
 	function isNotWatched(item: LibraryItem) {
-		if (notWatchedIds) return notWatchedIds.includes(item.bamabinId ?? -1);
-		return !loadingShelves && item.status === "queue";
+		return onNotWatchedList(item, notWatchedIds);
+	}
+
+	function isUnwatchedSeries(item: LibraryItem) {
+		if (item.kind !== "series") return false;
+		if (
+			item.status === "watching" ||
+			item.status === "paused" ||
+			item.status === "watched" ||
+			isViewing(item)
+		)
+			return false;
+		return isNotWatched(item);
 	}
 
 	function onShelf(item: LibraryItem, shelf: ShelfFilter) {
@@ -266,6 +283,7 @@ export function Library({
 		if (shelf === "candidate") return item.status === "candidate";
 		if (shelf === "favorites") return isFavorite(item);
 		if (shelf === "queue") return isNotWatched(item);
+		if (shelf === "unwatchedSeries") return isUnwatchedSeries(item);
 		if (shelf === "watched") return item.status === "watched";
 		return true;
 	}
@@ -287,10 +305,16 @@ export function Library({
 					item.favorite ||
 					(favoriteIds?.includes(item.bamabinId ?? -1) ?? false),
 			).length,
-			queue: library.filter((item) =>
-				notWatchedIds
-					? notWatchedIds.includes(item.bamabinId ?? -1)
-					: item.status === "queue",
+			queue: library.filter((item) => onNotWatchedList(item, notWatchedIds))
+				.length,
+			unwatchedSeries: library.filter(
+				(item) =>
+					item.kind === "series" &&
+					item.status !== "watching" &&
+					item.status !== "paused" &&
+					item.status !== "watched" &&
+					!isViewing(item) &&
+					onNotWatchedList(item, notWatchedIds),
 			).length,
 			watched: library.filter((item) => item.status === "watched").length,
 		};
@@ -299,7 +323,8 @@ export function Library({
 	const visible = useMemo(() => {
 		const unique = new Map<string, LibraryItem>();
 		for (const item of items) {
-			if (kind !== "all" && item.kind !== kind) continue;
+			if (status !== "unwatchedSeries" && kind !== "all" && item.kind !== kind)
+				continue;
 			if (!onShelf(item, status)) continue;
 			unique.set(item.bamabinId ? `bamabin:${item.bamabinId}` : item.id, item);
 		}
@@ -453,7 +478,7 @@ export function Library({
 					</button>
 				</div>
 
-				<div className="mt-3 flex justify-center">
+				<div className="scroll-row mt-3 flex justify-center overflow-x-auto">
 					{FILTERS.map((filter) => (
 						<button
 							key={filter.id}
@@ -599,17 +624,24 @@ export function Library({
 				<section className="mt-20 max-w-md">
 					<p className="serif text-3xl">Nothing in this shelf yet.</p>
 					<p className="mt-3 text-sm leading-6 text-[var(--muted)]">
-						{accountLimited && (status === "favorites" || status === "queue")
+						{accountLimited &&
+						(status === "favorites" ||
+							status === "queue" ||
+							status === "unwatchedSeries")
 							? "Bamabin blocked this list because the account is at its device limit."
 							: status === "paused"
 								? "Nothing is set aside. Open a title you started and mark it paused."
 								: status === "candidate"
 									? "Nothing to consider yet. Search above and add a title as a candidate."
-									: "Search above and add a title. Favorites and the not-watched list are read from Bamabin."}
+									: status === "unwatchedSeries"
+										? "No unwatched series yet. They come from the Bamabin not-watched list."
+										: "Search above and add a title. Favorites and the not-watched list are read from Bamabin."}
 					</p>
 					{accountLimited &&
 					devices.length &&
-					(status === "favorites" || status === "queue") ? (
+					(status === "favorites" ||
+						status === "queue" ||
+						status === "unwatchedSeries") ? (
 						<p className="mt-3 text-sm leading-6 text-[var(--muted)]">
 							Signed-in devices: {devices.join(", ")}. Remove one in Bamabin,
 							then log in here again.
@@ -1062,7 +1094,9 @@ function Detail({
 										aria-pressed={selected}
 										onClick={() => onChange(watchStatusPatch(item, value))}
 										className={`relative shrink-0 pb-1 disabled:opacity-50 ${selected ? "font-semibold" : "text-[var(--muted)]"}`}
-										style={selected ? { color: STATUS_COLOR[value] } : undefined}
+										style={
+											selected ? { color: STATUS_COLOR[value] } : undefined
+										}
 									>
 										{STATUS_LABEL[value]}
 										{selected ? (
@@ -1516,6 +1550,7 @@ const SHELF_GLYPH_SCALE: Record<ShelfFilter, number> = {
 	candidate: 1.08,
 	favorites: 1.15,
 	queue: 1.02,
+	unwatchedSeries: 1.05,
 	watched: 1.28,
 	all: 1.12,
 };
@@ -1550,6 +1585,14 @@ function ShelfIcon({
 	else if (id === "queue")
 		mark = (
 			<path d="M7 4.5h10a1 1 0 0 1 1 1V20l-6-3.2L6 20V5.5a1 1 0 0 1 1-1Z" />
+		);
+	else if (id === "unwatchedSeries")
+		mark = (
+			<>
+				<rect x="4" y="4.5" width="16" height="3.5" rx="1" />
+				<rect x="4" y="10.25" width="16" height="3.5" rx="1" />
+				<rect x="4" y="16" width="16" height="3.5" rx="1" />
+			</>
 		);
 	else if (id === "watched") mark = <path d="M5 12.5 9.2 17 19 7" />;
 	else
