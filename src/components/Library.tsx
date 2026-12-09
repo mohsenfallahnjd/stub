@@ -1,8 +1,15 @@
 "use client";
 
-import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import {
+	type FormEvent,
+	type ReactNode,
+	useEffect,
+	useMemo,
+	useRef,
+	useState,
+} from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { posterProxy } from "@/lib/media";
+import { cleanCatalogTitle, posterProxy } from "@/lib/media";
 import type {
 	LibraryItem,
 	SearchHit,
@@ -13,6 +20,7 @@ import type {
 type ShelfFilter = WatchStatus | "all" | "favorites";
 
 const STATUS_COLOR: Record<WatchStatus, string> = {
+	candidate: "#7c3aed",
 	queue: "#64748b",
 	watching: "#1d4ed8",
 	paused: "#c2410c",
@@ -20,6 +28,7 @@ const STATUS_COLOR: Record<WatchStatus, string> = {
 };
 
 const STATUS_LABEL: Record<WatchStatus, string> = {
+	candidate: "Candidate",
 	queue: "Not watched",
 	watching: "Watching",
 	paused: "Paused",
@@ -28,6 +37,7 @@ const STATUS_LABEL: Record<WatchStatus, string> = {
 
 const FILTERS: { id: ShelfFilter; label: string }[] = [
 	{ id: "watching", label: "Watching" },
+	{ id: "candidate", label: "Candidate" },
 	{ id: "paused", label: "Paused" },
 	{ id: "favorites", label: "Favorites" },
 	{ id: "queue", label: "Not watched" },
@@ -203,6 +213,7 @@ export function Library({
 		if (shelf === "watching")
 			return isViewing(item) || item.status === "watching";
 		if (shelf === "paused") return item.status === "paused";
+		if (shelf === "candidate") return item.status === "candidate";
 		if (shelf === "favorites") return isFavorite(item);
 		if (shelf === "queue") return isNotWatched(item);
 		if (shelf === "watched") return item.status === "watched";
@@ -220,6 +231,7 @@ export function Library({
 				(item) => isViewing(item) || item.status === "watching",
 			).length,
 			paused: library.filter((item) => item.status === "paused").length,
+			candidate: library.filter((item) => item.status === "candidate").length,
 			favorites: library.filter(
 				(item) =>
 					item.favorite ||
@@ -345,27 +357,28 @@ export function Library({
 		);
 	}
 
+	const shelfLabel =
+		FILTERS.find((filter) => filter.id === status)?.label ?? "Library";
+
 	return (
 		<main className="mx-auto min-h-screen max-w-lg px-4 pb-16">
 			<header className="sticky top-0 z-20 -mx-4 border-b border-[var(--line)] bg-white/95 px-4 pt-4 backdrop-blur">
 				<div className="flex items-center justify-between gap-3">
-					<p className="text-[10px] uppercase tracking-[0.22em] text-[var(--muted)]">
-						Stub
-					</p>
+					<h1 className="serif flex min-w-0 items-center gap-2 text-[1.7rem] leading-none">
+						<ShelfIcon id={status} size={24} fit />
+						<span className="truncate">{shelfLabel}</span>
+					</h1>
 					<button
 						type="button"
 						aria-label="Settings"
 						onClick={() => setSettingsOpen(true)}
-						className="rounded-lg p-2 text-[var(--ink)]"
+						className="-mr-1.5 shrink-0 rounded-full p-1.5 text-[var(--muted)]"
 					>
 						<GearIcon />
 					</button>
 				</div>
-				<h1 className="serif mt-2 text-[1.7rem] leading-none">
-					What you watched
-				</h1>
 
-				<div className="mt-4 flex justify-between">
+				<div className="mt-3 flex justify-center">
 					{FILTERS.map((filter) => (
 						<button
 							key={filter.id}
@@ -373,7 +386,7 @@ export function Library({
 							title={filter.label}
 							aria-label={`${filter.label}, ${counts[filter.id]}`}
 							onClick={() => setStatus(filter.id)}
-							className={`flex items-center gap-1 border-b-2 pb-2.5 text-sm ${status === filter.id ? "border-[var(--ink)] text-[var(--ink)]" : "border-transparent text-[var(--muted)]"}`}
+							className={`flex items-center gap-1 border-b-2 px-1.5 pb-1.5 pt-1 text-sm ${status === filter.id ? "border-[var(--ink)] text-[var(--ink)]" : "border-transparent text-[var(--muted)]"}`}
 						>
 							<ShelfIcon id={filter.id} />
 							<span className="tabular-nums">{counts[filter.id]}</span>
@@ -389,20 +402,7 @@ export function Library({
 				<div className="mt-3 h-0.5 w-full animate-pulse bg-[var(--ink)]" />
 			) : null}
 
-			<div className="mt-3 grid grid-cols-3 rounded-lg bg-[var(--soft)] p-1 text-sm">
-				{(["all", "movie", "series"] as const).map((value) => (
-					<button
-						key={value}
-						type="button"
-						onClick={() => setKind(value)}
-						className={`rounded-md py-1.5 ${kind === value ? "bg-white text-[var(--ink)] shadow-sm" : "text-[var(--muted)]"}`}
-					>
-						{value === "all" ? "Both" : value === "movie" ? "Films" : "Series"}
-					</button>
-				))}
-			</div>
-
-			<div className="relative mt-3">
+			<div className="relative mt-2 flex items-center gap-2">
 				<label className="sr-only" htmlFor="search">
 					Search films and series
 				</label>
@@ -411,10 +411,31 @@ export function Library({
 					value={query}
 					onChange={(event) => setQuery(event.target.value)}
 					placeholder="Add a film or series"
-					className="w-full rounded-lg border border-[var(--line)] bg-[var(--soft)] px-3 py-2.5 text-base outline-none placeholder:text-[#b0b0b0]"
+					className="min-w-0 flex-1 rounded-lg border border-[var(--line)] bg-[var(--soft)] px-3 py-2 text-base outline-none placeholder:text-[#b0b0b0]"
 				/>
+				<div className="flex shrink-0">
+					{(
+						[
+							["all", "Both"],
+							["movie", "Films"],
+							["series", "Series"],
+						] as const
+					).map(([value, label]) => (
+						<button
+							key={value}
+							type="button"
+							title={label}
+							aria-label={label}
+							aria-pressed={kind === value}
+							onClick={() => setKind(value)}
+							className={`p-2 ${kind === value ? "text-[var(--ink)]" : "text-[var(--muted)]"}`}
+						>
+							<KindIcon id={value} />
+						</button>
+					))}
+				</div>
 				{query.trim().length >= 2 ? (
-					<div className="absolute z-20 mt-2 w-full overflow-hidden rounded-2xl border border-[var(--line)] bg-white shadow-[var(--shadow)]">
+					<div className="absolute left-0 right-0 top-full z-20 mt-1 overflow-hidden rounded-2xl border border-[var(--line)] bg-white shadow-[var(--shadow)]">
 						{searching && hits.length === 0 ? (
 							<p className="px-4 py-3 text-sm text-[var(--muted)]">Looking…</p>
 						) : null}
@@ -424,6 +445,7 @@ export function Library({
 							</p>
 						) : null}
 						{hits.map((hit) => {
+							const name = cleanCatalogTitle(hit.title);
 							const owned = items.some(
 								(item) =>
 									item.id ===
@@ -441,11 +463,11 @@ export function Library({
 									/>
 									<div className="min-w-0 flex-1">
 										<p
-											className={`truncate text-sm ${hasPersian(hit.title) ? "fa" : ""}`}
-											dir={hasPersian(hit.title) ? "rtl" : undefined}
-											lang={hasPersian(hit.title) ? "fa" : undefined}
+											className={`truncate text-sm ${hasPersian(name) ? "fa" : ""}`}
+											dir={hasPersian(name) ? "rtl" : undefined}
+											lang={hasPersian(name) ? "fa" : undefined}
 										>
-											{hit.title}
+											{name}
 										</p>
 										<p className="truncate text-xs text-[var(--muted)]">
 											{hit.kind === "movie" ? "Film" : "Series"}
@@ -465,6 +487,14 @@ export function Library({
 										</span>
 									) : (
 										<div className="flex gap-1">
+											<button
+												type="button"
+												disabled={busy != null}
+												className="rounded-full bg-[var(--soft)] px-3 py-1 text-xs disabled:opacity-50"
+												onClick={() => addHit(hit, "candidate")}
+											>
+												{busy === `add:${hit.key}` ? "…" : "Candidate"}
+											</button>
 											<button
 												type="button"
 												disabled={busy != null}
@@ -501,9 +531,13 @@ export function Library({
 							? "Bamabin blocked this list because the account is at its device limit."
 							: status === "paused"
 								? "Nothing is set aside. Open a title you started and mark it paused."
-								: "Search above and add a title. Favorites and the not-watched list are read from Bamabin."}
+								: status === "candidate"
+									? "Nothing to consider yet. Search above and add a title as a candidate."
+									: "Search above and add a title. Favorites and the not-watched list are read from Bamabin."}
 					</p>
-					{accountLimited && devices.length ? (
+					{accountLimited &&
+					devices.length &&
+					(status === "favorites" || status === "queue") ? (
 						<p className="mt-3 text-sm leading-6 text-[var(--muted)]">
 							Signed-in devices: {devices.join(", ")}. Remove one in Bamabin,
 							then log in here again.
@@ -522,8 +556,9 @@ export function Library({
 									? `S${spot.season} E${spot.episode}`
 									: `E${spot.episode}`
 								: null;
+						const name = cleanCatalogTitle(item.title);
 						const year =
-							item.year && !item.title.trim().endsWith(String(item.year))
+							item.year && !name.trim().endsWith(String(item.year))
 								? String(item.year)
 								: null;
 						return (
@@ -540,19 +575,19 @@ export function Library({
 									/>
 									<span className="min-w-0 flex-1">
 										<span
-											className={`${hasPersian(item.title) ? "fa" : "serif"} block truncate text-xl leading-tight`}
-											dir={hasPersian(item.title) ? "rtl" : undefined}
-											lang={hasPersian(item.title) ? "fa" : undefined}
+											className={`${hasPersian(name) ? "fa" : "serif"} block truncate text-xl leading-tight`}
+											dir={hasPersian(name) ? "rtl" : undefined}
+											lang={hasPersian(name) ? "fa" : undefined}
 										>
-											{item.title}
+											{name}
 										</span>
-										{place || (item.faTitle && item.faTitle !== item.title) ? (
+										{place || (item.faTitle && item.faTitle !== name) ? (
 											<span className="mt-0.5 block truncate text-sm text-[var(--muted)]">
 												{place}
-												{place && item.faTitle && item.faTitle !== item.title
+												{place && item.faTitle && item.faTitle !== name
 													? " · "
 													: null}
-												{item.faTitle && item.faTitle !== item.title ? (
+												{item.faTitle && item.faTitle !== name ? (
 													<Fa>{item.faTitle}</Fa>
 												) : null}
 											</span>
@@ -789,7 +824,7 @@ function Detail({
 
 	const poster = detail?.posterUrl || item.posterUrl;
 	const backdrop = detail?.backdropUrl || poster;
-	const title = detail?.title || item.title;
+	const title = cleanCatalogTitle(detail?.title || item.title);
 	const faTitle = detail?.faTitle || item.faTitle;
 	const activeEpisode =
 		currentEpisode(item) ??
@@ -841,7 +876,8 @@ function Detail({
 				onTransitionEnd={(event) => {
 					if (event.target !== event.currentTarget) return;
 					if (event.propertyName !== "translate" || !closing.current) return;
-					if (closeTimer.current != null) window.clearTimeout(closeTimer.current);
+					if (closeTimer.current != null)
+						window.clearTimeout(closeTimer.current);
 					onCloseRef.current();
 				}}
 			>
@@ -869,9 +905,10 @@ function Detail({
 								{item.kind === "movie" ? "Film" : "Series"}
 							</p>
 							<h2
-								className={`${hasPersian(title) ? "fa" : "serif"} mt-1 text-3xl leading-[0.95] sm:text-5xl`}
-								dir={hasPersian(title) ? "rtl" : undefined}
+								className={`${hasPersian(title) ? "fa" : "serif"} mt-1 line-clamp-3 text-balance text-2xl leading-snug sm:text-4xl`}
+								dir={hasPersian(title) ? "rtl" : "ltr"}
 								lang={hasPersian(title) ? "fa" : undefined}
+								title={title}
 							>
 								{title}
 							</h2>
@@ -939,34 +976,34 @@ function Detail({
 							role="group"
 							aria-label="Watch status"
 						>
-							{(["queue", "watching", "paused", "watched"] as const).map(
-								(value) => {
-									const selected = item.status === value;
-									const color = STATUS_COLOR[value];
-									return (
-										<button
-											key={value}
-											type="button"
-											disabled={saving}
-											aria-pressed={selected}
-											onClick={() => onChange(watchStatusPatch(item, value))}
-											className={`relative pb-1 disabled:opacity-50 ${selected ? "" : "text-[var(--muted)]"}`}
-											style={selected ? { color } : undefined}
-										>
-											{STATUS_LABEL[value]}
-											{selected ? (
-												<span
-													aria-hidden
-													className="absolute inset-x-0 bottom-0 h-0.5"
-													style={{
-														backgroundImage: `repeating-linear-gradient(-45deg, ${color} 0 1px, transparent 1px 3px)`,
-													}}
-												/>
-											) : null}
-										</button>
-									);
-								},
-							)}
+							{(
+								["candidate", "queue", "watching", "paused", "watched"] as const
+							).map((value) => {
+								const selected = item.status === value;
+								const color = STATUS_COLOR[value];
+								return (
+									<button
+										key={value}
+										type="button"
+										disabled={saving}
+										aria-pressed={selected}
+										onClick={() => onChange(watchStatusPatch(item, value))}
+										className={`relative pb-1 disabled:opacity-50 ${selected ? "" : "text-[var(--muted)]"}`}
+										style={selected ? { color } : undefined}
+									>
+										{STATUS_LABEL[value]}
+										{selected ? (
+											<span
+												aria-hidden
+												className="absolute inset-x-0 bottom-0 h-0.5"
+												style={{
+													backgroundImage: `repeating-linear-gradient(-45deg, ${color} 0 1px, transparent 1px 3px)`,
+												}}
+											/>
+										) : null}
+									</button>
+								);
+							})}
 						</div>
 					</div>
 
@@ -1003,11 +1040,13 @@ function Detail({
 					) : null}
 
 					{overview ? (
-						<p className="mt-8 text-sm leading-6 text-[#3a3a3a]">{overview}</p>
+						<p className="mt-8 text-[11px] uppercase tracking-[0.18em] text-[var(--muted)]">
+							overview
+						</p>
 					) : null}
-					{detail?.overviewFa ? (
-						<p className="fa mt-3 text-sm leading-7 text-[#3a3a3a]" dir="rtl">
-							{detail.overviewFa}
+					{detail?.overviewFa || overview ? (
+						<p className="fa mt-1 text-sm leading-6 text-[#3a3a3a]" dir="rtl">
+							{detail?.overviewFa || overview}
 						</p>
 					) : null}
 
@@ -1153,24 +1192,22 @@ function EpisodeBoard({
 		(sum, group) => sum + group.episodes.length,
 		0,
 	);
-	const active =
-		item.status === "watching" || item.status === "paused"
-			? (item.episodes?.find((row) => row.state === "viewing") ??
-				(item.episode != null
-					? { season: item.season ?? 1, episode: item.episode }
-					: undefined))
-			: undefined;
+	const cursor =
+		item.episodes?.find((row) => row.state === "viewing") ??
+		(item.episode != null
+			? { season: item.season ?? 1, episode: item.episode }
+			: undefined);
 	const seenIn = (season: number, episode: number) => {
-		if (active && season === active.season && episode === active.episode)
+		const here =
+			cursor != null && season === cursor.season && episode === cursor.episode;
+		if (here && (item.status === "watching" || item.status === "paused"))
 			return false;
-		if (isBeforeActive(season, episode, active)) return true;
+		if (item.status === "watched") return true;
+		if (isBeforeActive(season, episode, cursor)) return true;
 		const mark = item.episodes?.find(
 			(row) => row.season === season && row.episode === episode,
 		);
-		if (item.status === "watched" && mark?.state === "viewing") return true;
-		return (
-			mark?.state === "watched" || (mark != null && mark.state !== "viewing")
-		);
+		return mark?.state === "watched";
 	};
 	const watchedCount = groups.reduce(
 		(sum, group) =>
@@ -1211,60 +1248,64 @@ function EpisodeBoard({
 						seenIn(group.season, episode),
 					).length;
 					return (
-						<div key={group.season}>
-							<div className="flex items-center justify-start gap-3 border-b border-dashed border-red-500 pb-3">
-								<div>
-									<p className="text-sm">Season {group.season}</p>
-									<p className="text-xs tabular-nums text-[var(--muted)]">
-										{seen}/{group.episodes.length}
-									</p>
-								</div>
-								<div className="flex flex-1 gap-1.5">
-									{group.episodes.map((episode) => {
-										const viewing = Boolean(
-											active &&
-												group.season === active.season &&
-												episode === active.episode,
-										);
-										const earlier =
-											!viewing && isBeforeActive(group.season, episode, active);
-										const watched =
-											!viewing && !earlier && seenIn(group.season, episode);
-										return (
-											<button
-												key={episode}
-												type="button"
-												disabled={saving}
-												aria-pressed={watched || earlier || viewing}
-												onClick={() => onMark(group.season, episode)}
-												title={
-													viewing
-														? item.status === "paused"
-															? "Paused here"
-															: "Still watching"
-														: earlier
-															? "Watched"
-															: watched
-																? "Watched. Click to clear."
-																: "Mark watched"
-												}
-												className={`flex h-9 flex-1 items-center justify-center rounded-lg text-xs tabular-nums disabled:opacity-50 ${
-													viewing && item.status === "paused"
-														? "border border-dashed border-[var(--ink)] bg-white font-medium text-[var(--ink)]"
-														: viewing
-															? "border-2 border-[var(--ink)] bg-white font-medium text-[var(--ink)] shadow-[0_0_0_3px_rgba(20,20,20,0.12)]"
-															: earlier
-																? hatchedEpisode
-																: watched
-																	? "bg-[var(--ink)] text-white"
-																	: "border border-[var(--line)] text-[var(--muted)]"
-												}`}
-											>
-												{episode}
-											</button>
-										);
-									})}
-								</div>
+						<div
+							key={group.season}
+							className="border-b border-dashed border-gray-300 pb-3"
+						>
+							<div className="mb-2 flex items-baseline justify-between gap-3">
+								<p className="text-sm">Season {group.season}</p>
+								<p className="text-xs tabular-nums text-[var(--muted)]">
+									{seen}/{group.episodes.length}
+								</p>
+							</div>
+							<div className="flex flex-wrap gap-1.5">
+								{group.episodes.map((episode) => {
+									const viewing = Boolean(
+										cursor &&
+											(item.status === "watching" ||
+												item.status === "paused") &&
+											group.season === cursor.season &&
+											episode === cursor.episode,
+									);
+									const watched = !viewing && seenIn(group.season, episode);
+									const marked = item.episodes?.some(
+										(row) =>
+											row.season === group.season &&
+											row.episode === episode &&
+											row.state === "watched",
+									);
+									return (
+										<button
+											key={episode}
+											type="button"
+											disabled={saving}
+											aria-pressed={watched || viewing}
+											onClick={() => onMark(group.season, episode)}
+											title={
+												viewing
+													? item.status === "paused"
+														? "Paused here"
+														: "Still watching"
+													: watched
+														? marked
+															? "Watched. Click to clear."
+															: "Watched"
+														: "Mark watched"
+											}
+											className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-xs tabular-nums disabled:opacity-50 ${
+												viewing && item.status === "paused"
+													? "border border-dashed border-[var(--ink)] bg-white font-medium text-[var(--ink)]"
+													: viewing
+														? "border-2 border-[var(--ink)] bg-white font-medium text-[var(--ink)] shadow-[0_0_0_3px_rgba(20,20,20,0.12)]"
+														: watched
+															? hatchedEpisode
+															: "border border-[var(--line)] text-[var(--muted)]"
+											}`}
+										>
+											{episode}
+										</button>
+									);
+								})}
 							</div>
 							{/* <div className="mt-2 h-1 overflow-hidden rounded-full bg-[var(--line)]">
 								<div
@@ -1352,10 +1393,10 @@ function Settings({
 	);
 }
 
-function ShelfIcon({ id }: { id: ShelfFilter }) {
+function KindIcon({ id }: { id: KindFilter }) {
 	const props = {
-		width: 18,
-		height: 18,
+		width: 20,
+		height: 20,
 		viewBox: "0 0 24 24",
 		fill: "none",
 		"aria-hidden": true as const,
@@ -1364,42 +1405,108 @@ function ShelfIcon({ id }: { id: ShelfFilter }) {
 		strokeLinecap: "round" as const,
 		strokeLinejoin: "round" as const,
 	};
-	if (id === "watching")
+	if (id === "movie")
 		return (
 			<svg {...props}>
-				<path d="M8 6.5v11l10-5.5-10-5.5Z" />
+				<rect x="4" y="4" width="16" height="16" rx="1.5" />
+				<path d="M4 8.5h16" />
+				<path d="M4 15.5h16" />
+				<path d="M8.5 4v4.5" />
+				<path d="M12 4v4.5" />
+				<path d="M15.5 4v4.5" />
+				<path d="M8.5 15.5V20" />
+				<path d="M12 15.5V20" />
+				<path d="M15.5 15.5V20" />
 			</svg>
 		);
-	if (id === "paused")
+	if (id === "series")
 		return (
 			<svg {...props}>
-				<path d="M9 6v12" />
-				<path d="M15 6v12" />
-			</svg>
-		);
-	if (id === "favorites")
-		return (
-			<svg {...props}>
-				<path d="M12 19.5s-6.5-4.1-6.5-8.2a3.6 3.6 0 0 1 6.5-2 3.6 3.6 0 0 1 6.5 2c0 4.1-6.5 8.2-6.5 8.2Z" />
-			</svg>
-		);
-	if (id === "queue")
-		return (
-			<svg {...props}>
-				<path d="M7 4.5h10a1 1 0 0 1 1 1V20l-6-3.2L6 20V5.5a1 1 0 0 1 1-1Z" />
-			</svg>
-		);
-	if (id === "watched")
-		return (
-			<svg {...props}>
-				<path d="M5 12.5 9.2 17 19 7" />
+				<rect x="4" y="4.5" width="16" height="3.5" rx="1" />
+				<rect x="4" y="10.25" width="16" height="3.5" rx="1" />
+				<rect x="4" y="16" width="16" height="3.5" rx="1" />
 			</svg>
 		);
 	return (
 		<svg {...props}>
-			<path d="M4 7h16" />
-			<path d="M4 12h16" />
-			<path d="M4 17h16" />
+			<rect x="4" y="4" width="7" height="7" rx="1.2" />
+			<rect x="13" y="4" width="7" height="7" rx="1.2" />
+			<rect x="4" y="13" width="7" height="7" rx="1.2" />
+			<rect x="13" y="13" width="7" height="7" rx="1.2" />
+		</svg>
+	);
+}
+
+const SHELF_GLYPH_SCALE: Record<ShelfFilter, number> = {
+	watching: 1.55,
+	paused: 1.35,
+	candidate: 1.08,
+	favorites: 1.15,
+	queue: 1.02,
+	watched: 1.28,
+	all: 1.12,
+};
+
+function ShelfIcon({
+	id,
+	size = 18,
+	fit = false,
+}: {
+	id: ShelfFilter;
+	size?: number;
+	fit?: boolean;
+}) {
+	const scale = fit ? SHELF_GLYPH_SCALE[id] : 1;
+	let mark: ReactNode;
+	if (id === "watching") mark = <path d="M8 6.5v11l10-5.5-10-5.5Z" />;
+	else if (id === "paused")
+		mark = (
+			<>
+				<path d="M9 6v12" />
+				<path d="M15 6v12" />
+			</>
+		);
+	else if (id === "candidate")
+		mark = (
+			<path d="M12 4.2 13.5 10.5 19.8 12 13.5 13.5 12 19.8 10.5 13.5 4.2 12 10.5 10.5 12 4.2Z" />
+		);
+	else if (id === "favorites")
+		mark = (
+			<path d="M12 19.5s-6.5-4.1-6.5-8.2a3.6 3.6 0 0 1 6.5-2 3.6 3.6 0 0 1 6.5 2c0 4.1-6.5 8.2-6.5 8.2Z" />
+		);
+	else if (id === "queue")
+		mark = (
+			<path d="M7 4.5h10a1 1 0 0 1 1 1V20l-6-3.2L6 20V5.5a1 1 0 0 1 1-1Z" />
+		);
+	else if (id === "watched") mark = <path d="M5 12.5 9.2 17 19 7" />;
+	else
+		mark = (
+			<>
+				<path d="M4 7h16" />
+				<path d="M4 12h16" />
+				<path d="M4 17h16" />
+			</>
+		);
+	return (
+		<svg
+			width={size}
+			height={size}
+			viewBox="0 0 24 24"
+			fill="none"
+			aria-hidden="true"
+			stroke="currentColor"
+			strokeWidth={1.6}
+			strokeLinecap="round"
+			strokeLinejoin="round"
+			className="shrink-0"
+		>
+			{scale === 1 ? (
+				mark
+			) : (
+				<g transform={`translate(12 12) scale(${scale}) translate(-12 -12)`}>
+					{mark}
+				</g>
+			)}
 		</svg>
 	);
 }
@@ -1425,8 +1532,8 @@ function Heart({ filled }: { filled: boolean }) {
 function GearIcon() {
 	return (
 		<svg
-			width="22"
-			height="22"
+			width="18"
+			height="18"
 			viewBox="0 0 24 24"
 			fill="none"
 			aria-hidden="true"

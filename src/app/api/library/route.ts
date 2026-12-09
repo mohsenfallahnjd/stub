@@ -5,7 +5,7 @@ import type { LibraryItem, WatchStatus } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 
-const statuses: WatchStatus[] = ["queue", "watching", "paused", "watched"];
+const statuses: WatchStatus[] = ["candidate", "queue", "watching", "paused", "watched"];
 
 export async function GET() {
   const items = await readLibrary();

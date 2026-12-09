@@ -1,4 +1,4 @@
-export type WatchStatus = "queue" | "watching" | "paused" | "watched";
+export type WatchStatus = "candidate" | "queue" | "watching" | "paused" | "watched";
 export type MediaKind = "movie" | "series";
 
 export type LibraryItem = {
