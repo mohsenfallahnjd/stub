@@ -1,0 +1,45 @@
+@import "tailwindcss";
+
+:root {
+  --paper: #ffffff;
+  --ink: #141414;
+  --muted: #8a8a8a;
+  --line: #ececec;
+  --soft: #f5f5f5;
+  --shadow: 0 18px 50px rgba(20, 20, 20, 0.08);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+}
+
+body {
+  font-family: var(--font-sans), "Avenir Next", sans-serif;
+  min-height: 100vh;
+}
+
+button,
+input {
+  font: inherit;
+}
+
+::selection {
+  background: #111;
+  color: #fff;
+}
+
+.serif {
+  font-family: var(--font-serif), Georgia, serif;
+  font-optical-sizing: auto;
+}
+
+.fa {
+  font-family: var(--font-fa), var(--font-sans), sans-serif;
+}
