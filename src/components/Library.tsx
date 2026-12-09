@@ -8,6 +8,7 @@ import {
 	useRef,
 	useState,
 } from "react";
+import { toast } from "@yusufceng1z/ding-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { cleanCatalogTitle, posterProxy } from "@/lib/media";
 import type {
@@ -20,11 +21,11 @@ import type {
 type ShelfFilter = WatchStatus | "all" | "favorites";
 
 const STATUS_COLOR: Record<WatchStatus, string> = {
-	candidate: "#7c3aed",
-	queue: "#64748b",
-	watching: "#1d4ed8",
-	paused: "#c2410c",
-	watched: "#15803d",
+	candidate: "#6e56cf",
+	queue: "#6f6f6f",
+	watching: "#3451b2",
+	paused: "#e06a2c",
+	watched: "#18794e",
 };
 
 const STATUS_LABEL: Record<WatchStatus, string> = {
@@ -91,6 +92,56 @@ function isViewing(item: LibraryItem) {
 	return item.progressPercent != null && item.progressPercent < 100;
 }
 
+function savedMessage(item: LibraryItem, patch: Partial<LibraryItem>) {
+	const name = cleanCatalogTitle(item.title);
+	if (typeof patch.favorite === "boolean") {
+		return {
+			title: patch.favorite ? "Added to favorites" : "Removed from favorites",
+			description: name,
+		};
+	}
+	if (patch.status) {
+		const title: Record<WatchStatus, string> = {
+			candidate: "Marked as a candidate",
+			queue: "Marked not watched",
+			watching: "Now watching",
+			paused: "Paused",
+			watched: "Marked watched",
+		};
+		return { title: title[patch.status], description: name };
+	}
+	if (patch.episodes) {
+		const before = new Set(
+			(item.episodes ?? [])
+				.filter((episode) => episode.state === "watched")
+				.map((episode) => `${episode.season}:${episode.episode}`),
+		);
+		const after = patch.episodes.filter(
+			(episode) => episode.state === "watched",
+		);
+		const added = after.find(
+			(episode) => !before.has(`${episode.season}:${episode.episode}`),
+		);
+		if (added) {
+			return {
+				title: "Marked watched",
+				description: `S${added.season} E${added.episode}`,
+			};
+		}
+		const removed = [...before].find(
+			(key) =>
+				!after.some(
+					(episode) => `${episode.season}:${episode.episode}` === key,
+				),
+		);
+		if (removed) {
+			const [season, episode] = removed.split(":");
+			return { title: "Cleared", description: `S${season} E${episode}` };
+		}
+	}
+	return { title: "Saved", description: name };
+}
+
 function hasPersian(value: string) {
 	return /[\u0600-\u06FF]/.test(value);
 }
@@ -124,7 +175,6 @@ export function Library({
 	const [debouncedQuery, setDebouncedQuery] = useState("");
 	const [selectedId, setSelectedId] = useState<string | null>(null);
 	const [settingsOpen, setSettingsOpen] = useState(false);
-	const [notice, setNotice] = useState<string | null>(null);
 	const [busy, setBusy] = useState<string | null>(null);
 	const [accountLimited, setAccountLimited] = useState(false);
 	const [devices, setDevices] = useState<string[]>([]);
@@ -280,19 +330,37 @@ export function Library({
 				headers: { "Content-Type": "application/json" },
 				body: JSON.stringify({ item }),
 			});
-			const body = (await response.json()) as { items?: LibraryItem[] };
+			const body = (await response.json()) as {
+				items?: LibraryItem[];
+				error?: string;
+			};
+			if (!response.ok) {
+				toast.error(body.error || "Could not add that title.");
+				return;
+			}
 			if (body.items) rememberLibrary(body.items);
 			setQuery("");
 			setDebouncedQuery("");
 			setStatus(nextStatus);
+			const added: Record<WatchStatus, string> = {
+				candidate: "Added as a candidate",
+				queue: "Added to not watched",
+				watching: "Started watching",
+				paused: "Paused",
+				watched: "Marked watched",
+			};
+			toast.success(added[nextStatus], {
+				description: cleanCatalogTitle(hit.title),
+				duration: 2800,
+			});
 		} finally {
 			setBusy(null);
 		}
 	}
 
 	async function update(id: string, patch: Partial<LibraryItem>) {
+		const before = items.find((row) => row.id === id);
 		setBusy(`save:${id}`);
-		setNotice(null);
 		try {
 			const response = await fetch("/api/library", {
 				method: "PATCH",
@@ -305,10 +373,17 @@ export function Library({
 				error?: string;
 			};
 			if (!response.ok) {
-				setNotice(body.error || "Could not save that change.");
+				toast.error(body.error || "Could not save that change.");
 				return;
 			}
 			if (!body.items) return;
+			if (before) {
+				const message = savedMessage(before, patch);
+				toast.success(message.title, {
+					description: message.description,
+					duration: 2800,
+				});
+			}
 			let nextFavoriteIds: number[] | undefined;
 			if (typeof patch.favorite === "boolean" && body.item?.bamabinId != null) {
 				const bamabinId = body.item.bamabinId;
@@ -395,9 +470,6 @@ export function Library({
 				</div>
 			</header>
 
-			{notice ? (
-				<p className="mt-3 text-sm text-[var(--muted)]">{notice}</p>
-			) : null}
 			{busy ? (
 				<div className="mt-3 h-0.5 w-full animate-pulse bg-[var(--ink)]" />
 			) : null}
@@ -960,19 +1032,21 @@ function Detail({
 						</p>
 					) : null}
 
-					<div className="mt-5 flex flex-wrap items-center gap-x-4 gap-y-2 text-sm">
+					<div className="friendly mt-5 flex items-center gap-3 text-sm font-medium">
 						<button
 							type="button"
 							disabled={saving}
 							aria-pressed={Boolean(item.favorite)}
+							aria-label={
+								item.favorite ? "Remove from favorites" : "Add to favorites"
+							}
 							onClick={() => onChange({ favorite: !item.favorite })}
-							className={`inline-flex items-center gap-1.5 disabled:opacity-50 ${item.favorite ? "text-[#e11d48]" : "text-[var(--muted)]"}`}
+							className={`shrink-0 disabled:opacity-50 ${item.favorite ? "text-[#e11d48]" : "text-[var(--muted)]"}`}
 						>
 							<Heart filled={Boolean(item.favorite)} />
-							{item.favorite ? "Favorited" : "Favorite"}
 						</button>
 						<div
-							className="flex flex-wrap gap-x-4 gap-y-2"
+							className="scroll-row flex min-w-0 gap-3 overflow-x-auto"
 							role="group"
 							aria-label="Watch status"
 						>
@@ -980,7 +1054,6 @@ function Detail({
 								["candidate", "queue", "watching", "paused", "watched"] as const
 							).map((value) => {
 								const selected = item.status === value;
-								const color = STATUS_COLOR[value];
 								return (
 									<button
 										key={value}
@@ -988,16 +1061,16 @@ function Detail({
 										disabled={saving}
 										aria-pressed={selected}
 										onClick={() => onChange(watchStatusPatch(item, value))}
-										className={`relative pb-1 disabled:opacity-50 ${selected ? "" : "text-[var(--muted)]"}`}
-										style={selected ? { color } : undefined}
+										className={`relative shrink-0 pb-1 disabled:opacity-50 ${selected ? "font-semibold" : "text-[var(--muted)]"}`}
+										style={selected ? { color: STATUS_COLOR[value] } : undefined}
 									>
 										{STATUS_LABEL[value]}
 										{selected ? (
 											<span
 												aria-hidden
-												className="absolute inset-x-0 bottom-0 h-0.5"
+												className="absolute inset-x-0 bottom-0 h-[3px] rounded-full"
 												style={{
-													backgroundImage: `repeating-linear-gradient(-45deg, ${color} 0 1px, transparent 1px 3px)`,
+													backgroundImage: `repeating-linear-gradient(-45deg, ${STATUS_COLOR[value]} 0 1.5px, transparent 1.5px 3.5px)`,
 												}}
 											/>
 										) : null}
@@ -1013,7 +1086,7 @@ function Detail({
 							season={activeEpisode.season}
 							episode={activeEpisode.episode}
 							progress={activeEpisode.progressPercent}
-							color="#1d4ed8"
+							color={STATUS_COLOR.watching}
 						/>
 					) : null}
 
@@ -1023,7 +1096,7 @@ function Detail({
 							season={pausedAt.season}
 							episode={pausedAt.episode}
 							progress={pausedAt.progress}
-							color="#c2410c"
+							color={STATUS_COLOR.paused}
 						/>
 					) : null}
 

@@ -7,6 +7,7 @@
       "dependencies": {
         "@tanstack/react-query": "^5.108.7",
         "@vercel/blob": "^2.9.0",
+        "@yusufceng1z/ding-react": "^0.0.10",
         "next": "16.2.6",
         "react": "19.2.4",
         "react-dom": "19.2.4",
@@ -153,6 +154,10 @@
     "@vercel/cli-exec": ["@vercel/cli-exec@1.0.1", "", { "dependencies": { "execa": "5.1.1" } }, "sha512-g9XerViJ/paZujufXYcu5XYI2vU2rtB4sgdpjUHde5RnOkdmpu0ngH46LCFGHoPXO/C+qDPSczIHIRN+8Q2YKQ=="],
 
     "@vercel/oidc": ["@vercel/oidc@3.8.10", "", { "dependencies": { "@vercel/cli-config": "0.3.1", "@vercel/cli-exec": "1.0.1", "jose": "^5.9.6" } }, "sha512-sPw1kIfQEA6/2dB+zlAJHnhhNBRJ8t/t4HfFvKO+g0EPBA7NbCKyGovuhgAV6Mnl865ka7HqCEguIy596czdAw=="],
+
+    "@yusufceng1z/ding": ["@yusufceng1z/ding@0.0.10", "", {}, "sha512-6G6fXed0H17y9Yxuq8s3WfWKJ2qPqNvr+KwBvksYxfm6Z2coJCw5qsMdfuQMofZm3+cpzQHu+78A5VcYVuwaiQ=="],
+
+    "@yusufceng1z/ding-react": ["@yusufceng1z/ding-react@0.0.10", "", { "dependencies": { "@yusufceng1z/ding": "0.0.10" }, "peerDependencies": { "react": ">=18" } }, "sha512-mEJwYnfHXoDQRaVczFmsTDMbAwrWB/FEaRMWoNdaFoXBYElI5LAC8xHPI4f/2JixiwQkbhBK/u5epffmn157Nw=="],
 
     "async-retry": ["async-retry@1.3.3", "", { "dependencies": { "retry": "0.13.1" } }, "sha512-wfr/jstw9xNi/0teMHrRW7dsz3Lt5ARhYNZ2ewpadnhaIp5mbALhOAP+EAdsC7t4Z6wqsDVv9+W6gm1Dk9mEyw=="],
 

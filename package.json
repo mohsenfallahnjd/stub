@@ -10,6 +10,7 @@
   "dependencies": {
     "@tanstack/react-query": "^5.108.7",
     "@vercel/blob": "^2.9.0",
+    "@yusufceng1z/ding-react": "^0.0.10",
     "next": "16.2.6",
     "react": "19.2.4",
     "react-dom": "19.2.4"

@@ -1,10 +1,16 @@
 import type { Metadata } from "next";
-import { Geist, Newsreader, Vazirmatn } from "next/font/google";
+import { Geist, Newsreader, Nunito, Vazirmatn } from "next/font/google";
 import { Providers } from "./providers";
 import "./globals.css";
 import type { Viewport } from "next";
 
 const sans = Geist({ subsets: ["latin"], variable: "--font-sans" });
+const friendly = Nunito({
+	subsets: ["latin"],
+	weight: ["500", "600"],
+	variable: "--font-friendly",
+	display: "swap",
+});
 const serif = Newsreader({ subsets: ["latin"], variable: "--font-serif" });
 const fa = Vazirmatn({
 	subsets: ["arabic", "latin"],
@@ -31,7 +37,7 @@ export default function RootLayout({
 	return (
 		<html lang="en">
 			<body
-				className={`${sans.variable} ${serif.variable} ${fa.variable} ${sans.className}`}
+				className={`${sans.variable} ${friendly.variable} ${serif.variable} ${fa.variable} ${sans.className}`}
 			>
 				<Providers>{children}</Providers>
 			</body>
