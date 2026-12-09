@@ -51,7 +51,6 @@ input {
 .tst-viewport.tst-viewport {
   --tst-bg: #fff;
   --tst-fg: #141414;
-  --tst-success: #141414;
   --tst-radius: 14px;
   --tst-shadow: 0 0 0 1px var(--line), 0 12px 32px rgba(20, 20, 20, 0.08);
   font-family: var(--font-sans), "Avenir Next", sans-serif;
