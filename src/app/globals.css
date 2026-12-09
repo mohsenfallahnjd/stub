@@ -48,6 +48,32 @@ input {
   font-family: var(--font-friendly), var(--font-sans), sans-serif;
 }
 
+.skeleton {
+  background: linear-gradient(
+    100deg,
+    var(--soft) 20%,
+    #ececec 40%,
+    var(--soft) 60%
+  );
+  background-size: 200% 100%;
+  animation: skeleton 1.3s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skeleton {
+    animation: none;
+  }
+}
+
+@keyframes skeleton {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: -100% 0;
+  }
+}
+
 .tst-viewport.tst-viewport {
   --tst-bg: #fff;
   --tst-fg: #141414;

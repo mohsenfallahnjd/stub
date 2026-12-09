@@ -186,6 +186,7 @@ export function Library({
 	const [devices, setDevices] = useState<string[]>([]);
 	const [favoriteIds, setFavoriteIds] = useState<number[] | null>(null);
 	const [notWatchedIds, setNotWatchedIds] = useState<number[] | null>(null);
+	const saveSeq = useRef(0);
 	const queryClient = useQueryClient();
 
 	const selected = items.find((item) => item.id === selectedId) ?? null;
@@ -384,7 +385,26 @@ export function Library({
 	}
 
 	async function update(id: string, patch: Partial<LibraryItem>) {
-		const before = items.find((row) => row.id === id);
+		const previous = items;
+		const previousFavorites = favoriteIds;
+		const before = previous.find((row) => row.id === id);
+		const seq = ++saveSeq.current;
+		if (before) {
+			let nextFavoriteIds: number[] | undefined;
+			if (typeof patch.favorite === "boolean" && before.bamabinId != null) {
+				const bamabinId = before.bamabinId;
+				const current = previousFavorites ?? [];
+				nextFavoriteIds = patch.favorite
+					? current.includes(bamabinId)
+						? current
+						: [...current, bamabinId]
+					: current.filter((value) => value !== bamabinId);
+			}
+			rememberLibrary(
+				previous.map((row) => (row.id === id ? { ...row, ...patch } : row)),
+				nextFavoriteIds,
+			);
+		}
 		setBusy(`save:${id}`);
 		try {
 			const response = await fetch("/api/library", {
@@ -397,7 +417,10 @@ export function Library({
 				item?: LibraryItem;
 				error?: string;
 			};
+			if (seq !== saveSeq.current) return;
 			if (!response.ok) {
+				rememberLibrary(previous, previousFavorites ?? undefined);
+				setFavoriteIds(previousFavorites);
 				toast.error(body.error || "Could not save that change.");
 				return;
 			}
@@ -420,8 +443,13 @@ export function Library({
 					: current.filter((value) => value !== bamabinId);
 			}
 			rememberLibrary(body.items, nextFavoriteIds);
+		} catch {
+			if (seq !== saveSeq.current) return;
+			rememberLibrary(previous, previousFavorites ?? undefined);
+			setFavoriteIds(previousFavorites);
+			toast.error("Could not save that change.");
 		} finally {
-			setBusy(null);
+			if (seq === saveSeq.current) setBusy(null);
 		}
 	}
 
@@ -985,7 +1013,7 @@ function Detail({
 					onCloseRef.current();
 				}}
 			>
-				<div className="relative h-56 bg-[var(--ink)] sm:h-72">
+				<div className="relative h-56 bg-[var(--soft)] sm:h-72">
 					<Cover url={backdrop} />
 					<div className="pointer-events-none absolute inset-0 bg-[linear-gradient(to_top,white_0%,rgba(255,255,255,0.92)_14%,transparent_46%,rgba(0,0,0,0.28)_100%)]" />
 					<button
@@ -1024,6 +1052,10 @@ function Detail({
 						</div>
 					</div>
 
+					{loadingDetail ? (
+						<DetailLoading series={item.kind === "series"} />
+					) : (
+						<>
 					{metaLine.length ? (
 						<p className="mt-5 text-sm leading-6 text-[var(--muted)]">
 							{metaLine.join(" · ")}
@@ -1041,9 +1073,6 @@ function Detail({
 								</span>
 							))}
 						</div>
-					) : null}
-					{loadingDetail ? (
-						<p className="mt-4 text-sm text-[var(--muted)]">Loading details…</p>
 					) : null}
 					{detail?.statusText ? (
 						<p
@@ -1064,54 +1093,90 @@ function Detail({
 						</p>
 					) : null}
 
-					<div className="friendly mt-5 flex items-center gap-3 text-sm font-medium">
-						<button
-							type="button"
-							disabled={saving}
-							aria-pressed={Boolean(item.favorite)}
-							aria-label={
-								item.favorite ? "Remove from favorites" : "Add to favorites"
-							}
-							onClick={() => onChange({ favorite: !item.favorite })}
-							className={`shrink-0 disabled:opacity-50 ${item.favorite ? "text-[#e11d48]" : "text-[var(--muted)]"}`}
-						>
-							<Heart filled={Boolean(item.favorite)} />
-						</button>
-						<div
-							className="scroll-row flex min-w-0 gap-3 overflow-x-auto"
-							role="group"
-							aria-label="Watch status"
-						>
-							{(
-								["candidate", "queue", "watching", "paused", "watched"] as const
-							).map((value) => {
-								const selected = item.status === value;
-								return (
-									<button
-										key={value}
-										type="button"
-										disabled={saving}
-										aria-pressed={selected}
-										onClick={() => onChange(watchStatusPatch(item, value))}
-										className={`relative shrink-0 pb-1 disabled:opacity-50 ${selected ? "font-semibold" : "text-[var(--muted)]"}`}
-										style={
-											selected ? { color: STATUS_COLOR[value] } : undefined
-										}
-									>
-										{STATUS_LABEL[value]}
-										{selected ? (
-											<span
-												aria-hidden
-												className="absolute inset-x-0 bottom-0 h-[3px] rounded-full"
-												style={{
-													backgroundImage: `repeating-linear-gradient(-45deg, ${STATUS_COLOR[value]} 0 1.5px, transparent 1.5px 3.5px)`,
-												}}
-											/>
-										) : null}
-									</button>
-								);
-							})}
+					<div className="mt-6">
+						<div className="flex items-center gap-1">
+							<div
+								className="grid min-w-0 flex-1 grid-cols-5"
+								role="group"
+								aria-label="Watch status"
+							>
+								{(
+									[
+										"candidate",
+										"queue",
+										"watching",
+										"paused",
+										"watched",
+									] as const
+								).map((value) => {
+									const selected = item.status === value;
+									const color = STATUS_COLOR[value];
+									return (
+										<button
+											key={value}
+											type="button"
+											aria-pressed={selected}
+											aria-label={STATUS_LABEL[value]}
+											onClick={() => {
+												if (selected) return;
+												onChange(watchStatusPatch(item, value));
+											}}
+											className={`flex h-11 items-center justify-center ${selected ? "" : "text-[var(--muted)]"}`}
+											style={selected ? { color } : undefined}
+										>
+											<ShelfIcon id={value} size={22} />
+										</button>
+									);
+								})}
+							</div>
+							<div className="w-px self-stretch bg-[var(--line)]" aria-hidden />
+							<button
+								type="button"
+								disabled={saving}
+								aria-pressed={Boolean(item.favorite)}
+								aria-label={
+									item.favorite
+										? "Remove from favorites"
+										: "Add to favorites"
+								}
+								onClick={() => onChange({ favorite: !item.favorite })}
+								className={`flex h-11 w-11 shrink-0 items-center justify-center disabled:opacity-50 ${item.favorite ? "text-[#e11d48]" : "text-[var(--muted)]"}`}
+							>
+								{item.favorite ? (
+									<Heart filled />
+								) : (
+									<ShelfIcon id="favorites" size={22} />
+								)}
+							</button>
 						</div>
+						<p className="friendly mt-1 flex flex-wrap items-end justify-center gap-x-2 gap-y-1 text-center text-sm font-semibold">
+							<span
+								className="relative inline-block pb-1"
+								style={{ color: STATUS_COLOR[item.status] }}
+							>
+								{STATUS_LABEL[item.status]}
+								<span
+									aria-hidden
+									className="absolute inset-x-0 bottom-0 h-[3px] rounded-full"
+									style={{
+										backgroundImage: `repeating-linear-gradient(-45deg, ${STATUS_COLOR[item.status]} 0 1.5px, transparent 1.5px 3.5px)`,
+									}}
+								/>
+							</span>
+							{item.favorite ? (
+								<span className="relative inline-block pb-1 text-[#e11d48]">
+									Favorite
+									<span
+										aria-hidden
+										className="absolute inset-x-0 bottom-0 h-[3px] rounded-full"
+										style={{
+											backgroundImage:
+												"repeating-linear-gradient(-45deg, #e11d48 0 1.5px, transparent 1.5px 3.5px)",
+										}}
+									/>
+								</span>
+							) : null}
+						</p>
 					</div>
 
 					{activeEpisode ? (
@@ -1182,8 +1247,46 @@ function Detail({
 							Open on Bamabin
 						</a>
 					) : null}
+						</>
+					)}
 				</div>
 			</aside>
+		</div>
+	);
+}
+
+function DetailLoading({ series }: { series: boolean }) {
+	return (
+		<div className="mt-6" aria-live="polite" aria-busy="true">
+			<p className="sr-only">Loading</p>
+			<div className="skeleton h-3 w-44 rounded-full" />
+			<div className="mt-3 flex gap-2">
+				<div className="skeleton h-6 w-16 rounded-full" />
+				<div className="skeleton h-6 w-20 rounded-full" />
+				<div className="skeleton h-6 w-14 rounded-full" />
+			</div>
+			<div className="mt-6 flex gap-3">
+				<div className="skeleton h-3.5 w-3.5 rounded-full" />
+				<div className="skeleton h-3.5 w-16 rounded-full" />
+				<div className="skeleton h-3.5 w-24 rounded-full" />
+				<div className="skeleton h-3.5 w-14 rounded-full" />
+				<div className="skeleton h-3.5 w-16 rounded-full" />
+			</div>
+			{series ? (
+				<>
+					<div className="skeleton mt-8 h-2.5 w-20 rounded-full" />
+					<div className="mt-3 flex flex-wrap gap-1.5">
+						{Array.from({ length: 12 }, (_, index) => (
+							<div key={index} className="skeleton h-9 w-9 rounded-lg" />
+						))}
+					</div>
+				</>
+			) : null}
+			<div className="mt-8 space-y-2">
+				<div className="skeleton h-3 w-full rounded-full" />
+				<div className="skeleton h-3 w-11/12 rounded-full" />
+				<div className="skeleton h-3 w-3/4 rounded-full" />
+			</div>
 		</div>
 	);
 }
@@ -1193,27 +1296,50 @@ function Cover({ url }: { url?: string }) {
 	const [current, setCurrent] = useState(src);
 	const [next, setNext] = useState<string | null>(null);
 	const [shown, setShown] = useState(false);
+	const [ready, setReady] = useState(false);
+	const [failed, setFailed] = useState(false);
+	const currentRef = useRef<HTMLImageElement>(null);
 
 	useEffect(() => {
 		if (!src || src === current) return;
 		if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+			setReady(false);
+			setFailed(false);
 			setCurrent(src);
 			setNext(null);
 			setShown(false);
 			return;
 		}
+		setFailed(false);
 		setShown(false);
 		setNext(src);
 	}, [src, current]);
 
+	useEffect(() => {
+		const node = currentRef.current;
+		if (!next && node?.complete && node.naturalWidth > 0) setReady(true);
+	}, [current, next]);
+
+	const showSkeleton = Boolean(current || next) && !ready && !failed;
+
 	return (
-		<div className="absolute inset-0 overflow-hidden">
+		<div className="absolute inset-0 overflow-hidden bg-[var(--ink)]">
+			<div
+				className={`skeleton absolute inset-0 transition-opacity duration-700 ease-out motion-reduce:transition-none ${showSkeleton ? "opacity-100" : "opacity-0"}`}
+			/>
 			{current ? (
 				// eslint-disable-next-line @next/next/no-img-element
 				<img
+					ref={currentRef}
 					src={current}
 					alt=""
-					className="absolute inset-0 h-full w-full object-cover object-[center_35%]"
+					onLoad={() => {
+						if (!next) setReady(true);
+					}}
+					onError={() => {
+						if (!next) setFailed(true);
+					}}
+					className={`absolute inset-0 h-full w-full object-cover object-[center_35%] transition-opacity duration-700 ease-out motion-reduce:transition-none ${ready ? "opacity-100" : "opacity-0"}`}
 				/>
 			) : null}
 			{next ? (
@@ -1232,6 +1358,7 @@ function Cover({ url }: { url?: string }) {
 						setCurrent(next);
 						setNext(null);
 						setShown(false);
+						setReady(true);
 					}}
 					className={`absolute inset-0 h-full w-full object-cover object-[center_35%] transition-opacity duration-700 ease-out motion-reduce:transition-none ${shown ? "opacity-100" : "opacity-0"}`}
 				/>
@@ -1627,11 +1754,17 @@ function ShelfIcon({
 	);
 }
 
-function Heart({ filled }: { filled: boolean }) {
+function Heart({
+	filled,
+	size = 22,
+}: {
+	filled: boolean;
+	size?: number;
+}) {
 	return (
 		<svg
-			width="15"
-			height="15"
+			width={size}
+			height={size}
 			viewBox="0 0 24 24"
 			aria-hidden="true"
 			fill={filled ? "currentColor" : "none"}
