@@ -10,9 +10,13 @@ import {
 } from "react";
 import { toast } from "@yusufceng1z/ding-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { cleanCatalogTitle, posterProxy } from "@/lib/media";
+import { cleanCatalogTitle, libraryWatchProof, posterProxy } from "@/lib/media";
 import type {
+	BamabinDevice,
+	CastMember,
+	CatalogTitle,
 	LibraryItem,
+	PersonDetail,
 	SearchHit,
 	TitleDetail,
 	WatchStatus,
@@ -52,9 +56,15 @@ type KindFilter = "all" | "movie" | "series";
 type ShelvesResponse = {
 	items?: LibraryItem[];
 	limited?: boolean;
-	devices?: string[];
+	devices?: BamabinDevice[];
 	favoriteIds?: number[];
 	notWatchedIds?: number[];
+};
+
+type DevicesResponse = {
+	devices: BamabinDevice[];
+	accessLimited: boolean;
+	error?: string;
 };
 
 function formatWhen(value?: string) {
@@ -182,6 +192,7 @@ export function Library({
 	const [loggedIn, setLoggedIn] = useState(initialLoggedIn);
 	const [username, setUsername] = useState(initialUsername);
 	const [items, setItems] = useState(initialItems);
+	const [ephemeral, setEphemeral] = useState<LibraryItem[]>([]);
 	const [status, setStatus] = useState<ShelfFilter>("watching");
 	const [kind, setKind] = useState<KindFilter>("all");
 	const [query, setQuery] = useState("");
@@ -190,13 +201,58 @@ export function Library({
 	const [settingsOpen, setSettingsOpen] = useState(false);
 	const [busy, setBusy] = useState<string | null>(null);
 	const [accountLimited, setAccountLimited] = useState(false);
-	const [devices, setDevices] = useState<string[]>([]);
+	const [devices, setDevices] = useState<BamabinDevice[]>([]);
 	const [favoriteIds, setFavoriteIds] = useState<number[] | null>(null);
 	const [notWatchedIds, setNotWatchedIds] = useState<number[] | null>(null);
 	const saveSeq = useRef(0);
 	const queryClient = useQueryClient();
 
-	const selected = items.find((item) => item.id === selectedId) ?? null;
+	const selected =
+		[...items, ...ephemeral].find((item) => item.id === selectedId) ?? null;
+
+	async function browseCatalog(title: CatalogTitle) {
+		let bamabinId = title.bamabinId;
+		if (!bamabinId && title.pageUrl) {
+			try {
+				const response = await fetch(
+					`/api/resolve?url=${encodeURIComponent(title.pageUrl)}`,
+				);
+				const body = (await response.json()) as { id?: number };
+				if (response.ok && body.id) bamabinId = body.id;
+			} catch {
+				/* resolve failed */
+			}
+		}
+		if (!bamabinId) {
+			toast.error("Could not open that title.");
+			return;
+		}
+		const id = `bamabin:${bamabinId}`;
+		const existing = [...items, ...ephemeral].find(
+			(row) => row.bamabinId === bamabinId,
+		);
+		if (existing) {
+			setSelectedId(existing.id);
+			return;
+		}
+		const stub: LibraryItem = {
+			id,
+			bamabinId,
+			kind: title.kind,
+			title: title.title,
+			year: title.year,
+			posterUrl: title.posterUrl,
+			overview: title.overview,
+			imdbRating: title.imdbRating,
+			pageUrl: title.pageUrl,
+			status: "candidate",
+			updatedAt: new Date().toISOString(),
+		};
+		setEphemeral((prev) =>
+			prev.some((row) => row.bamabinId === bamabinId) ? prev : [...prev, stub],
+		);
+		setSelectedId(id);
+	}
 
 	useEffect(() => {
 		const q = query.trim();
@@ -532,6 +588,7 @@ export function Library({
 				onBack={() => setSettingsOpen(false)}
 				onLogout={logout}
 				onSync={() => syncFromBamabin(false)}
+				onDevicesChange={setDevices}
 			/>
 		);
 	}
@@ -722,8 +779,9 @@ export function Library({
 						status === "queue" ||
 						status === "unwatchedSeries") ? (
 						<p className="mt-3 text-sm leading-6 text-[var(--muted)]">
-							Signed-in devices: {devices.join(", ")}. Remove one in Bamabin,
-							then log in here again.
+							Signed-in devices:{" "}
+							{devices.map((device) => device.label).join(", ")}. Remove one in
+							Settings, then sign in again.
 						</p>
 					) : null}
 				</section>
@@ -790,8 +848,11 @@ export function Library({
 				<Detail
 					item={{ ...selected, favorite: isFavorite(selected) }}
 					saving={busy === `save:${selected.id}`}
+					accountLimited={accountLimited}
+					devices={devices}
 					onClose={() => setSelectedId(null)}
 					onChange={(patch) => update(selected.id, patch)}
+					onBrowseCatalog={browseCatalog}
 				/>
 			) : null}
 		</main>
@@ -922,13 +983,19 @@ function PlaceCard({
 function Detail({
 	item,
 	saving,
+	accountLimited,
+	devices,
 	onClose,
 	onChange,
+	onBrowseCatalog,
 }: {
 	item: LibraryItem;
 	saving: boolean;
+	accountLimited: boolean;
+	devices: BamabinDevice[];
 	onClose: () => void;
 	onChange: (patch: Partial<LibraryItem>) => void;
+	onBrowseCatalog: (title: CatalogTitle) => void;
 }) {
 	const when = formatWhen(item.watchedAt);
 	const [open, setOpen] = useState(false);
@@ -976,6 +1043,37 @@ function Detail({
 	});
 	const detail = titleQuery.data ?? null;
 	const loadingDetail = Boolean(item.bamabinId) && titleQuery.isLoading;
+	const [castMember, setCastMember] = useState<CastMember | null>(null);
+
+	useEffect(() => {
+		setCastMember(null);
+	}, [item.id]);
+
+	const personQuery = useQuery({
+		queryKey: ["person", castMember?.id, castMember?.pageUrl],
+		enabled: Boolean(castMember),
+		staleTime: 30 * 60_000,
+		queryFn: async () => {
+			if (!castMember) return null;
+			const params = new URLSearchParams({ name: castMember.name });
+			if (castMember.pageUrl) params.set("link", castMember.pageUrl);
+			if (castMember.avatarUrl) params.set("avatar", castMember.avatarUrl);
+			const response = await fetch(
+				`/api/person/${castMember.id}?${params.toString()}`,
+			);
+			const body = (await response.json()) as {
+				person?: PersonDetail;
+				error?: string;
+			};
+			if (!response.ok) throw new Error(body.error || "Could not load person.");
+			return body.person ?? null;
+		},
+	});
+
+	function browseFromDetail(title: CatalogTitle) {
+		setCastMember(null);
+		onBrowseCatalog(title);
+	}
 
 	useEffect(() => {
 		const scrollY = window.scrollY;
@@ -1010,7 +1108,7 @@ function Detail({
 	const title = cleanCatalogTitle(detail?.title || item.title);
 	const faTitle = detail?.faTitle || item.faTitle;
 	const activeEpisode =
-		item.kind === "series"
+		item.kind === "series" && libraryWatchProof(item)
 			? (currentEpisode(item) ??
 				(item.status === "watching" &&
 				item.episode != null &&
@@ -1043,8 +1141,11 @@ function Detail({
 		(rating): rating is { label: string; value: string } => rating != null,
 	);
 	const metaLine = [
+		detail?.catalogSize,
 		detail?.year ?? item.year,
-		detail?.runtime,
+		detail?.runtime && !detail?.catalogSize?.includes(detail.runtime)
+			? detail.runtime
+			: null,
 		detail?.age && detail.age !== "نامشخص" ? detail.age : null,
 		detail?.imdbVotes ? `${detail.imdbVotes.toLocaleString()} votes` : null,
 		when,
@@ -1072,252 +1173,498 @@ function Detail({
 					onCloseRef.current();
 				}}
 			>
-				<div className="relative h-56 bg-[var(--soft)] sm:h-72">
-					<Cover url={backdrop} />
-					<div className="pointer-events-none absolute inset-0 bg-[linear-gradient(to_top,white_0%,rgba(255,255,255,0.92)_14%,transparent_46%,rgba(0,0,0,0.28)_100%)]" />
-					<button
-						type="button"
-						onClick={requestClose}
-						className="absolute right-4 top-4 rounded-full bg-black/45 px-3 py-1.5 text-sm text-white backdrop-blur-sm"
-					>
-						Close
-					</button>
-				</div>
+				<button
+					type="button"
+					onClick={requestClose}
+					className="absolute right-4 top-4 z-20 rounded-full bg-black/45 px-3 py-1.5 text-sm text-white backdrop-blur-sm"
+				>
+					Close
+				</button>
 
-				<div className="px-6 pb-12 sm:px-8">
-					<div className="flex items-end gap-4 sm:gap-5">
-						<Poster
-							url={poster}
-							title={title}
-							className="relative z-10 -mt-16 aspect-[2/3] w-28 shrink-0 shadow-[0_12px_40px_rgba(0,0,0,0.28)] ring-4 ring-white sm:-mt-24 sm:w-40"
-						/>
-						<div className="min-w-0 flex-1 pb-1">
-							<p className="text-[11px] uppercase tracking-[0.22em] text-[var(--muted)]">
-								{item.kind === "movie" ? "Film" : "Series"}
-							</p>
-							<h2
-								className={`${hasPersian(title) ? "fa" : "serif"} mt-1 line-clamp-3 text-balance text-2xl leading-snug sm:text-4xl`}
-								dir={hasPersian(title) ? "rtl" : "ltr"}
-								lang={hasPersian(title) ? "fa" : undefined}
-								title={title}
-							>
-								{title}
-							</h2>
-							{faTitle && faTitle !== title ? (
-								<p className="mt-2 text-left text-base text-[var(--muted)] sm:text-lg">
-									<Fa>{faTitle}</Fa>
-								</p>
-							) : null}
+				{castMember ? (
+					<PersonPanel
+						person={personQuery.data ?? null}
+						fallback={castMember}
+						loading={personQuery.isLoading}
+						onBack={() => setCastMember(null)}
+						onPick={browseFromDetail}
+					/>
+				) : (
+					<>
+						<div className="relative h-56 bg-[var(--soft)] sm:h-72">
+							<Cover url={backdrop} />
+							<div className="pointer-events-none absolute inset-0 bg-[linear-gradient(to_top,white_0%,rgba(255,255,255,0.92)_14%,transparent_46%,rgba(0,0,0,0.28)_100%)]" />
 						</div>
-					</div>
 
-					{loadingDetail ? (
-						<DetailLoading series={item.kind === "series"} />
-					) : (
-						<>
-					{metaLine.length ? (
-						<p className="mt-5 text-sm leading-6 text-[var(--muted)]">
-							{metaLine.join(" · ")}
-						</p>
-					) : null}
-					{ratings.length ? (
-						<div className="mt-3 flex flex-wrap gap-2">
-							{ratings.map((rating) => (
-								<span
-									key={rating.label}
-									className="rounded-full bg-[var(--soft)] px-2.5 py-1 text-xs"
-								>
-									<span className="text-[var(--muted)]">{rating.label}</span>{" "}
-									<span className="tabular-nums">{rating.value}</span>
-								</span>
-							))}
-						</div>
-					) : null}
-					{detail?.statusText ? (
-						<p
-							className={`mt-4 text-sm ${hasPersian(detail.statusText) ? "fa" : ""}`}
-							dir={hasPersian(detail.statusText) ? "rtl" : undefined}
-							lang={hasPersian(detail.statusText) ? "fa" : undefined}
-						>
-							{detail.statusText}
-						</p>
-					) : null}
-					{detail?.updateText ? (
-						<p
-							className={`mt-2 text-sm leading-6 text-[#3a3a3a] ${hasPersian(detail.updateText) ? "fa" : ""}`}
-							dir={hasPersian(detail.updateText) ? "rtl" : undefined}
-							lang={hasPersian(detail.updateText) ? "fa" : undefined}
-						>
-							{detail.updateText}
-						</p>
-					) : null}
-
-					<div className="mt-6">
-						<div className="flex items-center gap-1">
-							<div
-								className="grid min-w-0 flex-1 grid-cols-5"
-								role="group"
-								aria-label="Watch status"
-							>
-								{(
-									[
-										"candidate",
-										"queue",
-										"watching",
-										"paused",
-										"watched",
-									] as const
-								).map((value) => {
-									const selected = item.status === value;
-									const color = STATUS_COLOR[value];
-									return (
-										<button
-											key={value}
-											type="button"
-											aria-pressed={selected}
-											aria-label={STATUS_LABEL[value]}
-											onClick={() => {
-												if (selected) return;
-												onChange(watchStatusPatch(item, value));
-											}}
-											className={`flex h-11 items-center justify-center ${selected ? "" : "text-[var(--muted)]"}`}
-											style={selected ? { color } : undefined}
-										>
-											<ShelfIcon id={value} size={22} />
-										</button>
-									);
-								})}
-							</div>
-							<div className="w-px self-stretch bg-[var(--line)]" aria-hidden />
-							<button
-								type="button"
-								disabled={saving}
-								aria-pressed={Boolean(item.favorite)}
-								aria-label={
-									item.favorite
-										? "Remove from favorites"
-										: "Add to favorites"
-								}
-								onClick={() => onChange({ favorite: !item.favorite })}
-								className={`flex h-11 w-11 shrink-0 items-center justify-center disabled:opacity-50 ${item.favorite ? "text-[#e11d48]" : "text-[var(--muted)]"}`}
-							>
-								{item.favorite ? (
-									<Heart filled />
-								) : (
-									<ShelfIcon id="favorites" size={22} />
-								)}
-							</button>
-						</div>
-						<p className="friendly mt-1 flex flex-wrap items-end justify-center gap-x-2 gap-y-1 text-center text-sm font-semibold">
-							<span
-								className="relative inline-block pb-1"
-								style={{ color: STATUS_COLOR[item.status] }}
-							>
-								{STATUS_LABEL[item.status]}
-								<span
-									aria-hidden
-									className="absolute inset-x-0 bottom-0 h-[3px] rounded-full"
-									style={{
-										backgroundImage: `repeating-linear-gradient(-45deg, ${STATUS_COLOR[item.status]} 0 1.5px, transparent 1.5px 3.5px)`,
-									}}
+						<div className="px-6 pb-12 sm:px-8">
+							<div className="flex items-end gap-4 sm:gap-5">
+								<Poster
+									url={poster}
+									title={title}
+									className="relative z-10 -mt-16 aspect-[2/3] w-28 shrink-0 shadow-[0_12px_40px_rgba(0,0,0,0.28)] ring-4 ring-white sm:-mt-24 sm:w-40"
 								/>
-							</span>
-							{item.favorite ? (
-								<span className="relative inline-block pb-1 text-[#e11d48]">
-									Favorite
-									<span
-										aria-hidden
-										className="absolute inset-x-0 bottom-0 h-[3px] rounded-full"
-										style={{
-											backgroundImage:
-												"repeating-linear-gradient(-45deg, #e11d48 0 1.5px, transparent 1.5px 3.5px)",
-										}}
-									/>
-								</span>
-							) : null}
-						</p>
-					</div>
+								<div className="min-w-0 flex-1 pb-1">
+									<p className="text-[11px] uppercase tracking-[0.22em] text-[var(--muted)]">
+										{item.kind === "movie" ? "Film" : "Series"}
+									</p>
+									<h2
+										className={`${hasPersian(title) ? "fa" : "serif"} mt-1 line-clamp-3 text-balance text-2xl leading-snug sm:text-4xl`}
+										dir={hasPersian(title) ? "rtl" : "ltr"}
+										lang={hasPersian(title) ? "fa" : undefined}
+										title={title}
+									>
+										{title}
+									</h2>
+									{faTitle && faTitle !== title ? (
+										<p className="mt-2 text-left text-base text-[var(--muted)] sm:text-lg">
+											<Fa>{faTitle}</Fa>
+										</p>
+									) : null}
+								</div>
+							</div>
 
-					{activeEpisode ? (
-						<PlaceCard
-							label="Watching now"
-							season={activeEpisode.season}
-							episode={activeEpisode.episode}
-							progress={activeEpisode.progressPercent}
-							color={STATUS_COLOR.watching}
-						/>
-					) : null}
+							{loadingDetail ? (
+								<DetailLoading series={item.kind === "series"} />
+							) : (
+								<>
+									{metaLine.length ? (
+										<p className="mt-5 text-sm leading-6 text-[var(--muted)]">
+											{metaLine.join(" · ")}
+										</p>
+									) : null}
+									{ratings.length ? (
+										<div className="mt-3 flex flex-wrap gap-2">
+											{ratings.map((rating) => (
+												<span
+													key={rating.label}
+													className="rounded-full bg-[var(--soft)] px-2.5 py-1 text-xs"
+												>
+													<span className="text-[var(--muted)]">
+														{rating.label}
+													</span>{" "}
+													<span className="tabular-nums">{rating.value}</span>
+												</span>
+											))}
+										</div>
+									) : null}
+									{detail?.statusText ? (
+										<p
+											className={`mt-4 text-sm ${hasPersian(detail.statusText) ? "fa" : ""}`}
+											dir={hasPersian(detail.statusText) ? "rtl" : undefined}
+											lang={hasPersian(detail.statusText) ? "fa" : undefined}
+										>
+											{detail.statusText}
+										</p>
+									) : null}
+									{detail?.updateText ? (
+										<p
+											className={`mt-2 text-sm leading-6 text-[#3a3a3a] ${hasPersian(detail.updateText) ? "fa" : ""}`}
+											dir={hasPersian(detail.updateText) ? "rtl" : undefined}
+											lang={hasPersian(detail.updateText) ? "fa" : undefined}
+										>
+											{detail.updateText}
+										</p>
+									) : null}
 
-					{movieProgress != null ? (
-						<PlaceCard
-							label="Watching now"
-							progress={movieProgress}
-							color={STATUS_COLOR.watching}
-						/>
-					) : null}
+									<div className="mt-6">
+										<div className="flex items-center gap-1">
+											<div
+												className="grid min-w-0 flex-1 grid-cols-5"
+												role="group"
+												aria-label="Watch status"
+											>
+												{(
+													[
+														"candidate",
+														"queue",
+														"watching",
+														"paused",
+														"watched",
+													] as const
+												).map((value) => {
+													const selected = item.status === value;
+													const color = STATUS_COLOR[value];
+													return (
+														<button
+															key={value}
+															type="button"
+															aria-pressed={selected}
+															aria-label={STATUS_LABEL[value]}
+															onClick={() => {
+																if (selected) return;
+																onChange(watchStatusPatch(item, value));
+															}}
+															className={`flex h-11 items-center justify-center ${selected ? "" : "text-[var(--muted)]"}`}
+															style={selected ? { color } : undefined}
+														>
+															<ShelfIcon id={value} size={22} />
+														</button>
+													);
+												})}
+											</div>
+											<div
+												className="w-px self-stretch bg-[var(--line)]"
+												aria-hidden
+											/>
+											<button
+												type="button"
+												disabled={saving}
+												aria-pressed={Boolean(item.favorite)}
+												aria-label={
+													item.favorite
+														? "Remove from favorites"
+														: "Add to favorites"
+												}
+												onClick={() => onChange({ favorite: !item.favorite })}
+												className={`flex h-11 w-11 shrink-0 items-center justify-center disabled:opacity-50 ${item.favorite ? "text-[#e11d48]" : "text-[var(--muted)]"}`}
+											>
+												{item.favorite ? (
+													<Heart filled />
+												) : (
+													<ShelfIcon id="favorites" size={22} />
+												)}
+											</button>
+										</div>
+										<p className="friendly mt-1 flex flex-wrap items-end justify-center gap-x-2 gap-y-1 text-center text-sm font-semibold">
+											<span
+												className="relative inline-block pb-1"
+												style={{ color: STATUS_COLOR[item.status] }}
+											>
+												{STATUS_LABEL[item.status]}
+												<span
+													aria-hidden
+													className="absolute inset-x-0 bottom-0 h-[3px] rounded-full"
+													style={{
+														backgroundImage: `repeating-linear-gradient(-45deg, ${STATUS_COLOR[item.status]} 0 1.5px, transparent 1.5px 3.5px)`,
+													}}
+												/>
+											</span>
+											{item.favorite ? (
+												<span className="relative inline-block pb-1 text-[#e11d48]">
+													Favorite
+													<span
+														aria-hidden
+														className="absolute inset-x-0 bottom-0 h-[3px] rounded-full"
+														style={{
+															backgroundImage:
+																"repeating-linear-gradient(-45deg, #e11d48 0 1.5px, transparent 1.5px 3.5px)",
+														}}
+													/>
+												</span>
+											) : null}
+										</p>
+									</div>
 
-					{pausedAt ? (
-						<PlaceCard
-							label="Paused at"
-							season={pausedAt.season}
-							episode={pausedAt.episode}
-							progress={pausedAt.progress}
-							color={STATUS_COLOR.paused}
-						/>
-					) : null}
+									{activeEpisode ? (
+										<PlaceCard
+											label="Watching now"
+											season={activeEpisode.season}
+											episode={activeEpisode.episode}
+											progress={activeEpisode.progressPercent}
+											color={STATUS_COLOR.watching}
+										/>
+									) : null}
 
-					{item.kind === "series" ? (
-						<EpisodeBoard
-							item={item}
-							seasons={detail?.seasons ?? []}
-							loading={loadingDetail}
-							saving={saving}
-							onMark={(season, episode) =>
-								onChange(markEpisode(item, season, episode))
-							}
-						/>
-					) : null}
+									{movieProgress != null ? (
+										<PlaceCard
+											label="Watching now"
+											progress={movieProgress}
+											color={STATUS_COLOR.watching}
+										/>
+									) : null}
 
-					{overview ? (
-						<p className="mt-8 text-[11px] uppercase tracking-[0.18em] text-[var(--muted)]">
-							overview
-						</p>
-					) : null}
-					{detail?.overviewFa || overview ? (
-						<p className="fa mt-1 text-sm leading-6 text-[#3a3a3a]" dir="rtl">
-							{detail?.overviewFa || overview}
-						</p>
-					) : null}
+									{pausedAt ? (
+										<PlaceCard
+											label="Paused at"
+											season={pausedAt.season}
+											episode={pausedAt.episode}
+											progress={pausedAt.progress}
+											color={STATUS_COLOR.paused}
+										/>
+									) : null}
 
-					{detail?.countries?.length ||
-					detail?.languages?.length ||
-					detail?.networks?.length ? (
-						<div className="mt-8 grid grid-cols-2 gap-x-6 gap-y-5 sm:grid-cols-3">
-							<MetaList label="Countries" values={detail?.countries} />
-							<MetaList label="Languages" values={detail?.languages} />
-							<MetaList label="Networks" values={detail?.networks} />
+									{item.kind === "series" ? (
+										<EpisodeBoard
+											item={item}
+											seasons={detail?.seasons ?? []}
+											loading={loadingDetail}
+											saving={saving}
+											accountLimited={
+												accountLimited || Boolean(detail?.accessLimited)
+											}
+											devices={devices}
+											onMark={(season, episode) =>
+												onChange(markEpisode(item, season, episode))
+											}
+										/>
+									) : null}
+
+									{overview ? (
+										<p className="mt-8 text-[11px] uppercase tracking-[0.18em] text-[var(--muted)]">
+											overview
+										</p>
+									) : null}
+									{detail?.overviewFa || overview ? (
+										<p
+											className="fa mt-1 text-sm leading-6 text-[#3a3a3a]"
+											dir="rtl"
+										>
+											{detail?.overviewFa || overview}
+										</p>
+									) : null}
+
+									{detail?.countries?.length ||
+									detail?.languages?.length ||
+									detail?.networks?.length ? (
+										<div className="mt-8 grid grid-cols-2 gap-x-6 gap-y-5 sm:grid-cols-3">
+											<MetaList label="Countries" values={detail?.countries} />
+											<MetaList label="Languages" values={detail?.languages} />
+											<MetaList label="Networks" values={detail?.networks} />
+										</div>
+									) : null}
+									{detail?.related?.length ? (
+										<div className="mt-8">
+											<h3 className="text-[11px] uppercase tracking-[0.18em] text-[var(--muted)]">
+												Related
+											</h3>
+											<div className="mt-3">
+												<CatalogStrip
+													titles={detail.related}
+													onPick={browseFromDetail}
+												/>
+											</div>
+										</div>
+									) : null}
+
+									{detail?.cast?.length ? (
+										<div className="mt-8">
+											<h3 className="text-[11px] uppercase tracking-[0.18em] text-[var(--muted)]">
+												Cast
+											</h3>
+											<div className="mt-3">
+												<CastRow cast={detail.cast} onSelect={setCastMember} />
+											</div>
+										</div>
+									) : null}
+
+									{detail?.pageUrl || item.pageUrl ? (
+										<a
+											href={detail?.pageUrl || item.pageUrl}
+											target="_blank"
+											rel="noreferrer"
+											className="mt-8 inline-block text-sm underline underline-offset-4"
+										>
+											Open on Bamabin
+										</a>
+									) : null}
+								</>
+							)}
 						</div>
-					) : null}
-					{detail?.cast?.length ? (
-						<div className="mt-5">
-							<MetaList label="Cast" values={detail.cast} />
-						</div>
-					) : null}
-
-					{detail?.pageUrl || item.pageUrl ? (
-						<a
-							href={detail?.pageUrl || item.pageUrl}
-							target="_blank"
-							rel="noreferrer"
-							className="mt-8 inline-block text-sm underline underline-offset-4"
-						>
-							Open on Bamabin
-						</a>
-					) : null}
-						</>
-					)}
-				</div>
+					</>
+				)}
 			</aside>
+		</div>
+	);
+}
+
+function CastAvatar({
+	url,
+	name,
+	className = "h-16 w-16",
+}: {
+	url?: string;
+	name: string;
+	className?: string;
+}) {
+	const src = posterProxy(url);
+	const shell = `${className} shrink-0 rounded-lg ring-1 ring-[var(--line)]`;
+	if (src) {
+		return (
+			<img
+				src={src}
+				alt=""
+				className={`${shell} object-cover`}
+				loading="lazy"
+			/>
+		);
+	}
+	return (
+		<div
+			className={`flex items-center justify-center bg-[var(--soft)] text-sm font-medium text-[var(--ink)] ${shell}`}
+		>
+			{name.trim().slice(0, 1).toUpperCase() || "?"}
+		</div>
+	);
+}
+
+function CastRow({
+	cast,
+	onSelect,
+}: {
+	cast: CastMember[];
+	onSelect: (member: CastMember) => void;
+}) {
+	return (
+		<div className="-mx-1 flex gap-4 overflow-x-auto pb-1">
+			{cast.map((member) => (
+				<button
+					key={member.id}
+					type="button"
+					onClick={() => onSelect(member)}
+					className="flex w-[4.75rem] shrink-0 flex-col items-center gap-2 text-center"
+				>
+					<CastAvatar url={member.avatarUrl} name={member.name} />
+					<span className="line-clamp-2 text-xs leading-tight text-[var(--ink)]">
+						{member.name}
+					</span>
+				</button>
+			))}
+		</div>
+	);
+}
+
+function catalogTitleKey(title: CatalogTitle) {
+	return title.bamabinId ?? title.pageUrl ?? `${title.kind}:${title.title}`;
+}
+
+function CatalogCard({
+	title,
+	onPick,
+}: {
+	title: CatalogTitle;
+	onPick: (title: CatalogTitle) => void;
+}) {
+	return (
+		<button
+			type="button"
+			onClick={() => onPick(title)}
+			className="w-full text-left"
+		>
+			<Poster
+				url={title.posterUrl}
+				title={title.title}
+				className="aspect-[2/3] w-full rounded-lg shadow-sm ring-1 ring-[var(--line)]"
+			/>
+			<p className="mt-2 line-clamp-2 text-xs leading-snug">{title.title}</p>
+			{title.year != null ? (
+				<p className="mt-0.5 text-[11px] tabular-nums text-[var(--muted)]">
+					{title.year}
+				</p>
+			) : null}
+		</button>
+	);
+}
+
+function CatalogStrip({
+	titles,
+	onPick,
+}: {
+	titles: CatalogTitle[];
+	onPick: (title: CatalogTitle) => void;
+}) {
+	return (
+		<ul className="-mx-1 flex list-none gap-3 overflow-x-auto pb-1">
+			{titles.map((title) => (
+				<li
+					key={catalogTitleKey(title)}
+					className="w-[6.5rem] shrink-0 sm:w-[7.25rem]"
+				>
+					<CatalogCard title={title} onPick={onPick} />
+				</li>
+			))}
+		</ul>
+	);
+}
+
+function CatalogGrid({
+	titles,
+	onPick,
+}: {
+	titles: CatalogTitle[];
+	onPick: (title: CatalogTitle) => void;
+}) {
+	return (
+		<ul className="grid list-none grid-cols-3 gap-x-3 gap-y-5 sm:grid-cols-4">
+			{titles.map((title) => (
+				<li key={catalogTitleKey(title)}>
+					<CatalogCard title={title} onPick={onPick} />
+				</li>
+			))}
+		</ul>
+	);
+}
+
+function PersonPanel({
+	person,
+	fallback,
+	loading,
+	onBack,
+	onPick,
+}: {
+	person: PersonDetail | null;
+	fallback: CastMember;
+	loading: boolean;
+	onBack: () => void;
+	onPick: (title: CatalogTitle) => void;
+}) {
+	const name = person?.name ?? fallback.name;
+	const avatar = person?.avatarUrl ?? fallback.avatarUrl;
+	const filmography = person?.filmography ?? [];
+
+	return (
+		<div className="px-6 pb-12 pt-6 sm:px-8">
+			<button
+				type="button"
+				onClick={onBack}
+				className="text-sm text-[var(--muted)] underline-offset-4 hover:underline"
+			>
+				Back to title
+			</button>
+			<div className="mt-6 flex flex-col items-center text-center sm:flex-row sm:items-end sm:gap-5 sm:text-left">
+				<CastAvatar
+					url={avatar}
+					name={name}
+					className="h-24 w-24 sm:h-28 sm:w-28"
+				/>
+				<div className="mt-4 min-w-0 sm:mt-0 sm:flex-1">
+					<p className="text-[11px] uppercase tracking-[0.22em] text-[var(--muted)]">
+						Cast
+					</p>
+					<h2 className="serif mt-1 text-3xl leading-snug sm:text-4xl">
+						{name}
+					</h2>
+				</div>
+			</div>
+
+			{loading ? (
+				<p className="mt-10 text-sm text-[var(--muted)]">
+					Loading filmography…
+				</p>
+			) : filmography.length ? (
+				<div className="mt-10">
+					<h3 className="text-[11px] uppercase tracking-[0.18em] text-[var(--muted)]">
+						Filmography
+					</h3>
+					<div className="mt-3">
+						<CatalogGrid titles={filmography} onPick={onPick} />
+					</div>
+				</div>
+			) : (
+				<p className="mt-10 text-sm leading-6 text-[var(--muted)]">
+					No titles found on Bamabin for this person.
+				</p>
+			)}
+
+			{person?.pageUrl ? (
+				<a
+					href={person.pageUrl}
+					target="_blank"
+					rel="noreferrer"
+					className="mt-8 inline-block text-sm underline underline-offset-4"
+				>
+					Open on Bamabin
+				</a>
+			) : null}
 		</div>
 	);
 }
@@ -1454,42 +1801,56 @@ function EpisodeBoard({
 	seasons,
 	loading,
 	saving,
+	accountLimited,
+	devices,
 	onMark,
 }: {
 	item: LibraryItem;
 	seasons: { season: number; episodes: number[] }[];
 	loading: boolean;
 	saving: boolean;
+	accountLimited: boolean;
+	devices: BamabinDevice[];
 	onMark: (season: number, episode: number) => void;
 }) {
-	const groups = seasons.length
-		? seasons
-		: loading
-			? []
-			: Object.entries(
-					(item.episodes ?? []).reduce<Record<number, number[]>>(
-						(groups, episode) => {
-							groups[episode.season] = [
-								...(groups[episode.season] ?? []),
-								episode.episode,
-							];
-							return groups;
-						},
-						{},
-					),
-				)
-					.map(([season, episodes]) => ({
-						season: Number(season),
-						episodes: [...episodes].sort((a, b) => a - b),
-					}))
-					.sort((a, b) => a.season - b.season);
+	const groups = seasons.length ? seasons : [];
 
 	if (loading) {
 		return (
 			<p className="mt-6 text-sm text-[var(--muted)]">Loading episodes…</p>
 		);
 	}
-	if (!groups.length) return null;
+	if (!groups.length) {
+		const pageUrl = item.pageUrl;
+		return (
+			<div className="mt-8">
+				<h3 className="text-[11px] uppercase tracking-[0.18em] text-[var(--muted)]">
+					Episodes
+				</h3>
+				<p className="mt-3 text-sm leading-6 text-[var(--muted)]">
+					{accountLimited
+						? "Bamabin is not sending the episode list because this account is at its device limit. Remove a device in Bamabin, log out here, and sign in again."
+						: "Bamabin did not return an episode list for this series."}
+				</p>
+				{accountLimited && devices.length ? (
+					<p className="mt-2 text-sm text-[var(--muted)]">
+						Signed-in devices:{" "}
+						{devices.map((device) => device.label).join(", ")}
+					</p>
+				) : null}
+				{pageUrl ? (
+					<a
+						href={pageUrl}
+						target="_blank"
+						rel="noreferrer"
+						className="mt-3 inline-block text-sm underline underline-offset-4"
+					>
+						Open on Bamabin
+					</a>
+				) : null}
+			</div>
+		);
+	}
 
 	const episodeTotal = groups.reduce(
 		(sum, group) => sum + group.episodes.length,
@@ -1651,13 +2012,65 @@ function Settings({
 	onBack,
 	onLogout,
 	onSync,
+	onDevicesChange,
 }: {
 	username: string;
 	busy: string | null;
 	onBack: () => void;
 	onLogout: () => void;
 	onSync: () => void;
+	onDevicesChange: (devices: BamabinDevice[]) => void;
 }) {
+	const queryClient = useQueryClient();
+	const [removingKey, setRemovingKey] = useState<string | null>(null);
+	const devicesQuery = useQuery({
+		queryKey: ["devices"],
+		queryFn: async () => {
+			const response = await fetch("/api/devices");
+			const body = (await response.json()) as DevicesResponse;
+			if (!response.ok)
+				throw new Error(body.error || "Could not load devices.");
+			return body;
+		},
+	});
+
+	useEffect(() => {
+		if (devicesQuery.data?.devices) onDevicesChange(devicesQuery.data.devices);
+	}, [devicesQuery.data?.devices, onDevicesChange]);
+
+	async function removeDevice(device: BamabinDevice) {
+		const key = `${device.type}:${device.name}`;
+		setRemovingKey(key);
+		try {
+			const response = await fetch("/api/devices", {
+				method: "DELETE",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ type: device.type, name: device.name }),
+			});
+			const body = (await response.json()) as DevicesResponse;
+			if (!response.ok) {
+				toast.error(body.error || "Could not remove that session.");
+				return;
+			}
+			onDevicesChange(body.devices);
+			queryClient.setQueryData<DevicesResponse>(["devices"], body);
+			await queryClient.invalidateQueries({ queryKey: ["shelves"] });
+			toast.success("Session removed", {
+				description: body.accessLimited
+					? "You may still be at the device limit until Bamabin updates."
+					: "Try syncing again or sign in fresh for full access.",
+				duration: 3200,
+			});
+		} catch {
+			toast.error("Could not remove that session.");
+		} finally {
+			setRemovingKey(null);
+		}
+	}
+
+	const devices = devicesQuery.data?.devices ?? [];
+	const accessLimited = Boolean(devicesQuery.data?.accessLimited);
+
 	return (
 		<main className="mx-auto min-h-screen max-w-lg px-4 pb-16">
 			<header className="sticky top-0 z-20 -mx-4 border-b border-[var(--line)] bg-white/95 px-4 py-3 backdrop-blur">
@@ -1686,11 +2099,63 @@ function Settings({
 
 			<section className="mt-8">
 				<p className="text-[10px] uppercase tracking-[0.22em] text-[var(--muted)]">
+					Devices
+				</p>
+				{accessLimited ? (
+					<p className="mt-2 text-sm leading-6 text-[var(--muted)]">
+						Your Bamabin account is at its device limit. Remove a session you no
+						longer use, then sync or sign in again for episode lists and
+						favorites.
+					</p>
+				) : (
+					<p className="mt-2 text-sm leading-6 text-[var(--muted)]">
+						Active Bamabin sessions on your account.
+					</p>
+				)}
+				{devicesQuery.isLoading ? (
+					<p className="mt-3 text-sm text-[var(--muted)]">Loading devices…</p>
+				) : devicesQuery.isError ? (
+					<p className="mt-3 text-sm text-[var(--muted)]">
+						Could not load devices.
+					</p>
+				) : devices.length ? (
+					<ul className="mt-3 divide-y divide-[var(--line)] rounded-xl border border-[var(--line)]">
+						{devices.map((device) => {
+							const key = `${device.type}:${device.name}`;
+							return (
+								<li key={key} className="flex items-center gap-3 px-3 py-3">
+									<div className="min-w-0 flex-1">
+										<p className="truncate text-sm">{device.label}</p>
+										{device.isCurrent ? (
+											<p className="text-xs text-[var(--muted)]">
+												This session
+											</p>
+										) : null}
+									</div>
+									<button
+										type="button"
+										disabled={removingKey != null || busy != null}
+										onClick={() => removeDevice(device)}
+										className="shrink-0 rounded-lg border border-[var(--line)] px-3 py-1.5 text-xs disabled:opacity-50"
+									>
+										{removingKey === key ? "Removing…" : "Remove"}
+									</button>
+								</li>
+							);
+						})}
+					</ul>
+				) : (
+					<p className="mt-3 text-sm text-[var(--muted)]">No devices found.</p>
+				)}
+			</section>
+
+			<section className="mt-8">
+				<p className="text-[10px] uppercase tracking-[0.22em] text-[var(--muted)]">
 					Bamabin
 				</p>
 				<p className="mt-2 text-sm leading-6 text-[var(--muted)]">
-					Pulls watch progress from your Bamabin account — including Android TV —
-					into this library.
+					Pulls watch progress from your Bamabin account — including Android TV
+					— into this library.
 				</p>
 				<button
 					type="button"

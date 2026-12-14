@@ -54,6 +54,39 @@ export type AppSettings = {
   bamabinDbPath: string;
 };
 
+export type BamabinDevice = {
+  type: string;
+  name: string;
+  isCurrent: boolean;
+  label: string;
+};
+
+export type CatalogTitle = {
+  bamabinId?: number;
+  kind: MediaKind;
+  title: string;
+  year?: number;
+  posterUrl?: string;
+  overview?: string;
+  imdbRating?: number;
+  pageUrl?: string;
+};
+
+export type CastMember = {
+  id: number;
+  name: string;
+  avatarUrl?: string;
+  pageUrl?: string;
+};
+
+export type PersonDetail = {
+  id: number;
+  name: string;
+  avatarUrl?: string;
+  pageUrl?: string;
+  filmography: CatalogTitle[];
+};
+
 export type TitleDetail = {
   id: number;
   kind: MediaKind;
@@ -76,10 +109,13 @@ export type TitleDetail = {
   countries: string[];
   languages: string[];
   networks: string[];
-  cast: string[];
+  cast: CastMember[];
+  related: CatalogTitle[];
   likePercent?: number;
   pageUrl?: string;
   season?: number;
   episode?: number;
   seasons: { season: number; episodes: number[] }[];
+  accessLimited?: boolean;
+  catalogSize?: string;
 };
