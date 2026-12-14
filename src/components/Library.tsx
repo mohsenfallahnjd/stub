@@ -76,9 +76,13 @@ function currentEpisode(item: LibraryItem) {
 function progressSpot(item: LibraryItem) {
 	if (item.status !== "watching" && item.status !== "paused") return null;
 	const marked = item.episodes?.find((episode) => episode.state === "viewing");
-	const episode = marked?.episode ?? item.episode;
 	const progress = marked?.progressPercent ?? item.progressPercent;
 	const percent = progress != null && progress < 100 ? progress : undefined;
+	if (item.kind === "movie") {
+		if (percent == null) return null;
+		return { progress: percent };
+	}
+	const episode = marked?.episode ?? item.episode;
 	if (episode == null && percent == null) return null;
 	return {
 		season: marked?.season ?? item.season,
@@ -94,8 +98,11 @@ function onNotWatchedList(item: LibraryItem, notWatchedIds: number[] | null) {
 
 function isViewing(item: LibraryItem) {
 	if (item.status !== "watching") return false;
+	if (item.kind === "movie") {
+		return item.progressPercent != null && item.progressPercent < 100;
+	}
 	if (currentEpisode(item)) return true;
-	return item.progressPercent != null && item.progressPercent < 100;
+	return item.progressPercent != null && item.progressPercent < 95;
 }
 
 function savedMessage(item: LibraryItem, patch: Partial<LibraryItem>) {
@@ -1003,15 +1010,23 @@ function Detail({
 	const title = cleanCatalogTitle(detail?.title || item.title);
 	const faTitle = detail?.faTitle || item.faTitle;
 	const activeEpisode =
-		currentEpisode(item) ??
-		(item.status === "watching" && item.episode != null
-			? {
-					season: item.season ?? 1,
-					episode: item.episode,
-					state: "viewing" as const,
-					progressPercent: item.progressPercent,
-				}
-			: undefined);
+		item.kind === "series"
+			? (currentEpisode(item) ??
+				(item.status === "watching" &&
+				item.episode != null &&
+				(item.progressPercent == null || item.progressPercent < 95)
+					? {
+							season: item.season ?? 1,
+							episode: item.episode,
+							state: "viewing" as const,
+							progressPercent: item.progressPercent,
+						}
+					: undefined))
+			: undefined;
+	const movieProgress =
+		item.kind === "movie" && item.status === "watching"
+			? progressSpot(item)?.progress
+			: undefined;
 	const pausedAt = item.status === "paused" ? progressSpot(item) : null;
 	const ratings = [
 		detail?.imdbRating != null
@@ -1233,6 +1248,14 @@ function Detail({
 						/>
 					) : null}
 
+					{movieProgress != null ? (
+						<PlaceCard
+							label="Watching now"
+							progress={movieProgress}
+							color={STATUS_COLOR.watching}
+						/>
+					) : null}
+
 					{pausedAt ? (
 						<PlaceCard
 							label="Paused at"
@@ -1441,25 +1464,27 @@ function EpisodeBoard({
 }) {
 	const groups = seasons.length
 		? seasons
-		: Object.entries(
-				(item.episodes ?? []).reduce<Record<number, number[]>>(
-					(groups, episode) => {
-						groups[episode.season] = [
-							...(groups[episode.season] ?? []),
-							episode.episode,
-						];
-						return groups;
-					},
-					{},
-				),
-			)
-				.map(([season, episodes]) => ({
-					season: Number(season),
-					episodes: [...episodes].sort((a, b) => a - b),
-				}))
-				.sort((a, b) => a.season - b.season);
+		: loading
+			? []
+			: Object.entries(
+					(item.episodes ?? []).reduce<Record<number, number[]>>(
+						(groups, episode) => {
+							groups[episode.season] = [
+								...(groups[episode.season] ?? []),
+								episode.episode,
+							];
+							return groups;
+						},
+						{},
+					),
+				)
+					.map(([season, episodes]) => ({
+						season: Number(season),
+						episodes: [...episodes].sort((a, b) => a - b),
+					}))
+					.sort((a, b) => a.season - b.season);
 
-	if (loading && groups.length === 0) {
+	if (loading) {
 		return (
 			<p className="mt-6 text-sm text-[var(--muted)]">Loading episodes…</p>
 		);

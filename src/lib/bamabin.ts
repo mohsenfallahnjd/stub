@@ -178,24 +178,30 @@ function episodeAtLeast(
   );
 }
 
-function postWatchFrom(post: BamabinPost): PostWatch {
-  const raw = post as BamabinPost & Record<string, unknown>;
-  const season = asNumber(raw.watch_season_id);
-  const episode = asNumber(raw.watch_episode_id);
-  const progress = asNumber(raw.watch_percent ?? raw.watch_progress ?? raw.progress_percent);
-  return {
-    season: season && season > 0 ? season : undefined,
-    episode: episode && episode > 0 ? episode : undefined,
-    progressPercent:
-      progress != null && progress >= 0 && progress <= 100 ? progress : undefined,
-  };
+function remoteIsActive(remote: RemoteWatch): boolean {
+  return Boolean(
+    remote.watched ||
+      remote.paused ||
+      remote.activelyWatching ||
+      (remote.progressPercent != null && remote.progressPercent < 100),
+  );
 }
 
-function localFromRemote(remote: RemoteWatch): LocalWatch {
+function localHasWatchActivity(local: LocalWatch): boolean {
+  if (local.movieMarked) return false;
+  if (local.episodes.some((episode) => episode.state === "viewing")) return true;
+  if (local.progressPercent != null && local.progressPercent < 95) return true;
+  return false;
+}
+
+function localFromRemote(remote: RemoteWatch): LocalWatch | undefined {
+  if (!remoteIsActive(remote)) return undefined;
   const row: LocalWatch = {
     id: remote.id,
     movieMarked: Boolean(remote.watched),
-    seriesTouched: Boolean(remote.season || remote.episode),
+    seriesTouched: Boolean(
+      remote.season || remote.episode || remote.activelyWatching || remote.paused,
+    ),
     episodes: [],
     season: remote.season,
     episode: remote.episode,
@@ -206,9 +212,11 @@ function localFromRemote(remote: RemoteWatch): LocalWatch {
       season: remote.season,
       episode: remote.episode,
       state:
-        remote.progressPercent != null && remote.progressPercent < 95
-          ? "viewing"
-          : "watched",
+        remote.watched && remote.progressPercent == null
+          ? "watched"
+          : remote.progressPercent != null && remote.progressPercent < 95
+            ? "viewing"
+            : "watched",
       progressPercent: remote.progressPercent,
     });
   }
@@ -216,30 +224,32 @@ function localFromRemote(remote: RemoteWatch): LocalWatch {
 }
 
 function statusFromRemote(remote: RemoteWatch | undefined): WatchStatus | undefined {
-  if (!remote) return undefined;
+  if (!remote || !remoteIsActive(remote)) return remote?.queued ? "queue" : undefined;
   if (remote.watched) return "watched";
   if (remote.paused) return "paused";
-  if (remote.season || remote.episode || remote.progressPercent != null) return "watching";
+  if (remote.activelyWatching || (remote.progressPercent != null && remote.progressPercent < 95)) {
+    return "watching";
+  }
   if (remote.queued) return "queue";
   return undefined;
 }
 
-function applyPostWatch(item: LibraryItem, postWatch: PostWatch) {
-  if (!postWatch.season) return;
-  if (!episodeAtLeast(postWatch.season, postWatch.episode, item.season, item.episode)) return;
-  item.season = postWatch.season;
-  item.episode = postWatch.episode;
-  if (postWatch.progressPercent != null) item.progressPercent = postWatch.progressPercent;
-  if (item.status === "queue" || item.status === "candidate") item.status = "watching";
+function clearSeriesProgress(item: LibraryItem) {
+  item.season = undefined;
+  item.episode = undefined;
+  item.progressPercent = undefined;
+  item.episodes = undefined;
 }
 
 function toItem(post: BamabinPost, local: LocalWatch | undefined, now: string): LibraryItem {
   const kind: MediaKind = asKind(post.type);
   const finished = post.movie_status === "finished" || post.movie_status === "ended";
-  let status: WatchStatus = "watching";
-  if (kind === "movie" && local?.movieMarked) status = "watched";
-  else if (kind === "series" && finished && (local?.progressPercent ?? 0) >= 95) status = "watched";
-  else if (!local) status = "queue";
+  let status: WatchStatus = "queue";
+  if (local) {
+    if (kind === "movie" && local.movieMarked) status = "watched";
+    else if (kind === "series" && finished && (local.progressPercent ?? 0) >= 95) status = "watched";
+    else if (localHasWatchActivity(local)) status = "watching";
+  }
 
   const rating = Number.parseFloat(post.imdb_rate ?? "");
   const overview = decodeText((post.en_summary || post.summary || "").replace(/<[^>]+>/g, "")).trim();
@@ -262,8 +272,23 @@ function toItem(post: BamabinPost, local: LocalWatch | undefined, now: string): 
     progressPercent: local?.progressPercent,
     watchedAt: local?.watchedAt,
     updatedAt: local?.watchedAt || now,
-    episodes: local?.episodes?.length ? local.episodes : undefined,
+    episodes: kind === "series" && local?.episodes?.length ? local.episodes : undefined,
   };
+}
+
+export function libraryWatchProof(item: LibraryItem): boolean {
+  if (item.status === "candidate") return true;
+  if (item.status === "paused") return true;
+  if (item.status === "watched") return true;
+  if (item.status !== "watching") return false;
+  if (item.kind === "movie") {
+    return item.progressPercent != null && item.progressPercent < 100;
+  }
+  if (item.episodes?.some((episode) => episode.state === "viewing" || episode.state === "watched")) {
+    return true;
+  }
+  if (item.progressPercent != null && item.progressPercent < 95) return true;
+  return false;
 }
 
 type RemoteWatch = {
@@ -273,12 +298,7 @@ type RemoteWatch = {
   watched?: boolean;
   queued?: boolean;
   paused?: boolean;
-  progressPercent?: number;
-};
-
-type PostWatch = {
-  season?: number;
-  episode?: number;
+  activelyWatching?: boolean;
   progressPercent?: number;
 };
 
@@ -301,22 +321,31 @@ function walkWatches(node: unknown, found: Map<number, RemoteWatch>, depth = 0) 
     const prev = found.get(id) ?? { id };
     const season = asNumber(obj.watch_season_id ?? obj.season ?? obj.watch_season);
     const episode = asNumber(obj.watch_episode_id ?? obj.episode ?? obj.watch_episode);
-    if (season && season > 0) prev.season = season;
-    if (episode && episode > 0) prev.episode = episode;
     const status = typeof obj.watch_status === "string" ? obj.watch_status.toLowerCase() : "";
     if (status === "watched" || status === "done" || status === "complete") prev.watched = true;
     if (status === "pause" || status === "paused" || status === "pausing") prev.paused = true;
-    if (status === "watching" || status === "continue") prev.paused = false;
+    if (status === "watching" || status === "continue") {
+      prev.activelyWatching = true;
+      prev.paused = false;
+    }
     if (obj.is_in_watchlist === true) prev.queued = true;
-    const progress = asNumber(
-      obj.watch_percent ?? obj.progress_percent ?? obj.watch_progress ?? obj.percent,
-    );
-    if (progress != null && progress >= 0 && progress <= 100) {
+
+    const progress = asNumber(obj.watch_percent ?? obj.progress_percent ?? obj.watch_progress);
+    const watchTime = asNumber(obj.watch_time ?? obj.watch_progress_time);
+    const duration = asNumber(obj.watch_duration ?? obj.duration);
+    const hasActivity =
+      Boolean(prev.watched || prev.paused || prev.activelyWatching) ||
+      progress != null ||
+      (watchTime != null && duration != null && duration > 0);
+
+    if (hasActivity) {
+      if (season && season > 0) prev.season = season;
+      if (episode && episode > 0) prev.episode = episode;
+    }
+    if (progress != null && progress >= 0 && progress <= 100 && hasActivity) {
       prev.progressPercent = Math.max(prev.progressPercent ?? 0, progress);
     }
-    const watchTime = asNumber(obj.watch_time ?? obj.time);
-    const duration = asNumber(obj.watch_duration ?? obj.duration);
-    if (watchTime != null && duration != null && duration > 0) {
+    if (watchTime != null && duration != null && duration > 0 && hasActivity) {
       const percent = Math.max(0, Math.min(100, Math.round((watchTime / duration) * 100)));
       prev.progressPercent = Math.max(prev.progressPercent ?? 0, percent);
     }
@@ -657,19 +686,6 @@ export async function syncBamabinLibrary(options: {
     byId.set(watch.id, row);
   }
 
-  for (const entry of options.library ?? []) {
-    if (!entry.bamabinId) continue;
-    if (
-      entry.status === "watching" ||
-      entry.status === "paused" ||
-      entry.status === "queue" ||
-      entry.status === "candidate"
-    ) {
-      const row = byId.get(entry.bamabinId) ?? {};
-      byId.set(entry.bamabinId, row);
-    }
-  }
-
   const items: LibraryItem[] = [];
   const missing: number[] = [];
   for (const [id, row] of byId) {
@@ -678,12 +694,15 @@ export async function syncBamabinLibrary(options: {
       missing.push(id);
       continue;
     }
-    const effectiveLocal = row.local ?? (row.remote ? localFromRemote(row.remote) : undefined);
+    const kind = asKind(post.type);
+    const remoteLocal = row.remote ? localFromRemote(row.remote) : undefined;
+    const effectiveLocal = row.local ?? remoteLocal;
     const item = toItem(post, effectiveLocal, now);
-    applyPostWatch(item, postWatchFrom(post));
 
     if (
       row.remote &&
+      remoteIsActive(row.remote) &&
+      kind === "series" &&
       episodeAtLeast(row.remote.season, row.remote.episode, item.season, item.episode)
     ) {
       if (row.remote.season) item.season = row.remote.season;
@@ -696,6 +715,13 @@ export async function syncBamabinLibrary(options: {
     else if (row.local && row.remote && remoteStatus && remoteStatus !== "queue") {
       item.status =
         rankStatus(remoteStatus) > rankStatus(item.status) ? remoteStatus : item.status;
+    }
+
+    if (kind === "movie") clearSeriesProgress(item);
+    if (item.status === "watching") {
+      const fromLocal = row.local ? localHasWatchActivity(row.local) : false;
+      const fromRemote = row.remote ? remoteIsActive(row.remote) : false;
+      if (!fromLocal && !fromRemote) item.status = "queue";
     }
 
     items.push(item);
