@@ -6,21 +6,39 @@ import { readLibrary, readSettings, upsertItems } from "@/lib/store";
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
+function newerPosition(
+  season?: number,
+  episode?: number,
+  prevSeason?: number,
+  prevEpisode?: number,
+) {
+  if (season == null || season <= 0) return false;
+  if (prevSeason == null || prevEpisode == null) return true;
+  return season > prevSeason || (season === prevSeason && (episode ?? 0) >= (prevEpisode ?? 0));
+}
+
 export async function POST() {
   const settings = await readSettings();
+  if (!settings.bamabinToken) {
+    return NextResponse.json({ error: "Sign in to Bamabin first." }, { status: 401 });
+  }
   try {
+    const current = await readLibrary();
     const { items, missing } = await syncBamabinLibrary({
       apiBase: settings.bamabinApiBase,
       token: settings.bamabinToken,
       dbPath: settings.bamabinDbPath,
+      library: current,
     });
     if (items.length === 0 && missing.length === 0) {
       return NextResponse.json(
-        { error: "No watch history yet. On this Mac, open Bamabin once. On Vercel, add BAMABIN_TOKEN." },
+        {
+          error:
+            "Bamabin returned no watch history yet. Play something on Android TV or the Bamabin app, then sync again.",
+        },
         { status: 404 },
       );
     }
-    const current = await readLibrary();
     const previous = new Map(current.map((item) => [item.id, item]));
     const merged = items.map((item) => {
       const prev = previous.get(item.id);
@@ -31,10 +49,16 @@ export async function POST() {
         if (index < 0) episodes.push(episode);
         else episodes[index] = episode;
       }
+      const useIncoming = newerPosition(item.season, item.episode, prev.season, prev.episode);
       return {
         ...item,
         tmdbId: prev.tmdbId ?? item.tmdbId,
         favorite: prev.favorite,
+        season: useIncoming ? item.season : prev.season,
+        episode: useIncoming ? item.episode : prev.episode,
+        progressPercent: useIncoming
+          ? (item.progressPercent ?? prev.progressPercent)
+          : prev.progressPercent,
         episodes: episodes.length ? episodes : undefined,
         status: rankStatus(prev.status) > rankStatus(item.status) ? prev.status : item.status,
       };

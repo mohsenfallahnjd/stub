@@ -256,6 +256,49 @@ export function Library({
 		);
 	}
 
+	const syncOnce = useRef(false);
+
+	async function syncFromBamabin(silent: boolean) {
+		setBusy("sync");
+		try {
+			const response = await fetch("/api/sync/bamabin", { method: "POST" });
+			const body = (await response.json()) as {
+				error?: string;
+				items?: LibraryItem[];
+				synced?: number;
+			};
+			if (!response.ok) {
+				if (!silent) toast.error(body.error || "Could not sync with Bamabin.");
+				return;
+			}
+			if (body.items) rememberLibrary(body.items);
+			await queryClient.invalidateQueries({ queryKey: ["shelves"] });
+			if (!silent && body.synced != null) {
+				toast.success("Synced with Bamabin", {
+					description:
+						body.synced > 0
+							? `Updated ${body.synced} title${body.synced === 1 ? "" : "s"} from your account.`
+							: "Your library is up to date.",
+					duration: 2800,
+				});
+			}
+		} catch {
+			if (!silent) toast.error("Could not sync with Bamabin.");
+		} finally {
+			setBusy(null);
+		}
+	}
+
+	useEffect(() => {
+		if (!loggedIn) {
+			syncOnce.current = false;
+			return;
+		}
+		if (syncOnce.current) return;
+		syncOnce.current = true;
+		void syncFromBamabin(true);
+	}, [loggedIn]);
+
 	function isFavorite(item: LibraryItem) {
 		if (item.favorite) return true;
 		return favoriteIds?.includes(item.bamabinId ?? -1) ?? false;
@@ -481,6 +524,7 @@ export function Library({
 				busy={busy}
 				onBack={() => setSettingsOpen(false)}
 				onLogout={logout}
+				onSync={() => syncFromBamabin(false)}
 			/>
 		);
 	}
@@ -1581,11 +1625,13 @@ function Settings({
 	busy,
 	onBack,
 	onLogout,
+	onSync,
 }: {
 	username: string;
 	busy: string | null;
 	onBack: () => void;
 	onLogout: () => void;
+	onSync: () => void;
 }) {
 	return (
 		<main className="mx-auto min-h-screen max-w-lg px-4 pb-16">
@@ -1611,6 +1657,24 @@ function Settings({
 					Account
 				</p>
 				<p className="mt-2 truncate text-base">{username}</p>
+			</section>
+
+			<section className="mt-8">
+				<p className="text-[10px] uppercase tracking-[0.22em] text-[var(--muted)]">
+					Bamabin
+				</p>
+				<p className="mt-2 text-sm leading-6 text-[var(--muted)]">
+					Pulls watch progress from your Bamabin account — including Android TV —
+					into this library.
+				</p>
+				<button
+					type="button"
+					onClick={onSync}
+					disabled={busy != null}
+					className="mt-3 w-full rounded-lg border border-[var(--line)] px-4 py-3 text-sm disabled:opacity-50"
+				>
+					{busy === "sync" ? "Syncing…" : "Sync watch history"}
+				</button>
 			</section>
 
 			<div className="mt-8 flex flex-col gap-3">
