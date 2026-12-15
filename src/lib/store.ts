@@ -99,6 +99,61 @@ export function writeLibrary(items: LibraryItem[]): Promise<LibraryItem[]> {
   });
 }
 
+async function readSettingsDoc(): Promise<AppSettings> {
+  const stored = (await readDoc<Partial<AppSettings>>(settingsPath, settingsBlob)) ?? {};
+  return { ...defaultSettings(), ...stored };
+}
+
+async function writeSettingsDoc(next: AppSettings) {
+  await writeDoc(settingsPath, settingsBlob, next);
+}
+
+function uniqueDismissed(ids: number[]): number[] {
+  return [...new Set(ids.filter((id) => Number.isFinite(id) && id > 0))];
+}
+
+export async function readDismissedBamabinIds(): Promise<Set<number>> {
+  const settings = await readSettingsDoc();
+  return new Set(settings.dismissedBamabinIds ?? []);
+}
+
+export async function dismissBamabinIds(...ids: number[]): Promise<void> {
+  if (!ids.length) return;
+  await exclusive(async () => {
+    const settings = await readSettingsDoc();
+    const merged = uniqueDismissed([...(settings.dismissedBamabinIds ?? []), ...ids]);
+    await writeSettingsDoc({ ...settings, dismissedBamabinIds: merged });
+  });
+}
+
+export async function undismissBamabinIds(...ids: number[]): Promise<void> {
+  if (!ids.length) return;
+  await exclusive(async () => {
+    const settings = await readSettingsDoc();
+    const drop = new Set(ids);
+    const next = (settings.dismissedBamabinIds ?? []).filter((id) => !drop.has(id));
+    await writeSettingsDoc({ ...settings, dismissedBamabinIds: next.length ? next : undefined });
+  });
+}
+
+export function deleteItem(id: string): Promise<LibraryItem[]> {
+  return exclusive(async () => {
+    const items = (await readDoc<LibraryItem[]>(libraryPath, libraryBlob)) ?? (seedLibrary as LibraryItem[]);
+    const removed = items.find((item) => item.id === id);
+    const next = sortLibrary(items.filter((item) => item.id !== id));
+    await writeDoc(libraryPath, libraryBlob, next);
+    if (removed?.bamabinId != null) {
+      const settings = await readSettingsDoc();
+      const merged = uniqueDismissed([
+        ...(settings.dismissedBamabinIds ?? []),
+        removed.bamabinId,
+      ]);
+      await writeSettingsDoc({ ...settings, dismissedBamabinIds: merged });
+    }
+    return next;
+  });
+}
+
 export function patchItem(id: string, patch: Partial<LibraryItem>): Promise<LibraryItem | null> {
   return exclusive(async () => {
     const items = (await readDoc<LibraryItem[]>(libraryPath, libraryBlob)) ?? (seedLibrary as LibraryItem[]);
@@ -131,10 +186,7 @@ export function upsertItems(incoming: LibraryItem[]): Promise<LibraryItem[]> {
 }
 
 export function readSettings(): Promise<AppSettings> {
-  return exclusive(async () => {
-    const stored = (await readDoc<Partial<AppSettings>>(settingsPath, settingsBlob)) ?? {};
-    return { ...defaultSettings(), ...stored };
-  });
+  return exclusive(async () => readSettingsDoc());
 }
 
 export function writeSettings(patch: Partial<AppSettings>): Promise<AppSettings> {

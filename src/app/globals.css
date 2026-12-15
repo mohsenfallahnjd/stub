@@ -74,12 +74,33 @@ input {
   }
 }
 
+.busy-bar {
+  animation: busy-bar 1.1s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .busy-bar {
+    animation: none;
+    width: 100%;
+  }
+}
+
+@keyframes busy-bar {
+  0% {
+    transform: translateX(-120%);
+  }
+  100% {
+    transform: translateX(280%);
+  }
+}
+
 .tst-viewport.tst-viewport {
   --tst-bg: #fff;
   --tst-fg: #141414;
   --tst-radius: 14px;
   --tst-shadow: 0 0 0 1px var(--line), 0 12px 32px rgba(20, 20, 20, 0.08);
-  font-family: var(--font-sans), "Avenir Next", sans-serif;
+  /* Skip Geist Fallback: its Arial face has no unicode-range, so it swallows Persian before Vazirmatn. */
+  font-family: "Geist", "Vazirmatn", sans-serif;
 }
 
 .scroll-row {

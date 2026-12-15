@@ -19,6 +19,10 @@ export type LibraryItem = {
   season?: number;
   episode?: number;
   progressPercent?: number;
+  /** Playback position in seconds, from Bamabin. */
+  progressSeconds?: number;
+  /** Title runtime in seconds, from Bamabin playback. */
+  durationSeconds?: number;
   watchedAt?: string;
   updatedAt: string;
   episodes?: EpisodeProgress[];
@@ -52,6 +56,8 @@ export type AppSettings = {
   bamabinToken: string;
   bamabinUsername: string;
   bamabinDbPath: string;
+  /** Bamabin post ids removed from Filmmark; shelves/sync must not re-import them. */
+  dismissedBamabinIds?: number[];
 };
 
 export type BamabinDevice = {
@@ -115,6 +121,9 @@ export type TitleDetail = {
   pageUrl?: string;
   season?: number;
   episode?: number;
+  watchProgress?: number;
+  watchSeconds?: number;
+  durationSeconds?: number;
   seasons: { season: number; episodes: number[] }[];
   accessLimited?: boolean;
   catalogSize?: string;

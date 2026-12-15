@@ -4,13 +4,18 @@ import {
 	type FormEvent,
 	type ReactNode,
 	useEffect,
+	useLayoutEffect,
 	useMemo,
 	useRef,
 	useState,
 } from "react";
 import { toast } from "@yusufceng1z/ding-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { cleanCatalogTitle, libraryWatchProof, posterProxy } from "@/lib/media";
+import {
+	cleanCatalogTitle,
+	hasPersian,
+	posterProxy,
+} from "@/lib/media";
 import type {
 	BamabinDevice,
 	CastMember,
@@ -23,6 +28,7 @@ import type {
 } from "@/lib/types";
 
 type ShelfFilter = WatchStatus | "all" | "favorites" | "unwatchedSeries";
+type TabShelfFilter = Exclude<ShelfFilter, "favorites">;
 
 const STATUS_COLOR: Record<WatchStatus, string> = {
 	candidate: "#6e56cf",
@@ -40,11 +46,10 @@ const STATUS_LABEL: Record<WatchStatus, string> = {
 	watched: "Watched",
 };
 
-const FILTERS: { id: ShelfFilter; label: string }[] = [
+const FILTERS: { id: TabShelfFilter; label: string }[] = [
 	{ id: "watching", label: "Watching" },
 	{ id: "candidate", label: "Candidate" },
 	{ id: "paused", label: "Paused" },
-	{ id: "favorites", label: "Favorites" },
 	{ id: "queue", label: "Not watched" },
 	// { id: "unwatchedSeries", label: "Unwatched series" },
 	{ id: "watched", label: "Watched" },
@@ -83,14 +88,31 @@ function currentEpisode(item: LibraryItem) {
 	return item.episodes?.find((episode) => episode.state === "viewing");
 }
 
+function formatWatchTime(seconds: number) {
+	const total = Math.max(0, Math.round(seconds));
+	const hours = Math.floor(total / 3600);
+	const minutes = Math.floor((total % 3600) / 60);
+	const remain = total % 60;
+	if (hours > 0) return `${hours}h ${String(minutes).padStart(2, "0")}m`;
+	if (minutes > 0) return remain > 0 ? `${minutes}m ${remain}s` : `${minutes}m`;
+	return `${remain}s`;
+}
+
 function progressSpot(item: LibraryItem) {
 	if (item.status !== "watching" && item.status !== "paused") return null;
 	const marked = item.episodes?.find((episode) => episode.state === "viewing");
 	const progress = marked?.progressPercent ?? item.progressPercent;
-	const percent = progress != null && progress < 100 ? progress : undefined;
+	const watchedSeconds = item.kind === "movie" ? item.progressSeconds : undefined;
+	const durationSeconds = item.kind === "movie" ? item.durationSeconds : undefined;
+	const fromClock =
+		watchedSeconds != null && durationSeconds != null && durationSeconds > 0
+			? Math.round((watchedSeconds / durationSeconds) * 100)
+			: undefined;
+	const rawPercent = progress ?? fromClock;
+	const percent = rawPercent != null && rawPercent < 100 ? rawPercent : undefined;
 	if (item.kind === "movie") {
-		if (percent == null) return null;
-		return { progress: percent };
+		if (percent == null && watchedSeconds == null) return null;
+		return { progress: percent, watchedSeconds, durationSeconds };
 	}
 	const episode = marked?.episode ?? item.episode;
 	if (episode == null && percent == null) return null;
@@ -98,12 +120,13 @@ function progressSpot(item: LibraryItem) {
 		season: marked?.season ?? item.season,
 		episode,
 		progress: percent,
+		watchedSeconds: undefined,
+		durationSeconds: undefined,
 	};
 }
 
-function onNotWatchedList(item: LibraryItem, notWatchedIds: number[] | null) {
-	if (item.status === "queue") return true;
-	return notWatchedIds?.includes(item.bamabinId ?? -1) ?? false;
+function onNotWatchedList(item: LibraryItem, _notWatchedIds: number[] | null) {
+	return item.status === "queue";
 }
 
 function isViewing(item: LibraryItem) {
@@ -165,10 +188,6 @@ function savedMessage(item: LibraryItem, patch: Partial<LibraryItem>) {
 	return { title: "Saved", description: name };
 }
 
-function hasPersian(value: string) {
-	return /[\u0600-\u06FF]/.test(value);
-}
-
 function Fa({
 	children,
 	className = "",
@@ -177,6 +196,25 @@ function Fa({
 		<span className={`fa ${className}`} dir="rtl" lang="fa">
 			{children}
 		</span>
+	);
+}
+
+function busyLabel(busy: string) {
+	if (busy === "sync") return "Syncing with Bamabin";
+	if (busy === "logout") return "Signing out";
+	if (busy.startsWith("add:")) return "Adding";
+	if (busy.startsWith("save:")) return "Saving";
+	return "Working";
+}
+
+function BusyBar({ busy }: { busy: string }) {
+	return (
+		<div className="mt-3" role="status" aria-live="polite">
+			<p className="text-xs text-[var(--muted)]">{busyLabel(busy)}</p>
+			<div className="mt-1.5 h-1 overflow-hidden rounded-full bg-[var(--line)]">
+				<div className="busy-bar h-full w-2/5 rounded-full bg-[var(--ink)]" />
+			</div>
+		</div>
 	);
 }
 
@@ -193,7 +231,7 @@ export function Library({
 	const [username, setUsername] = useState(initialUsername);
 	const [items, setItems] = useState(initialItems);
 	const [ephemeral, setEphemeral] = useState<LibraryItem[]>([]);
-	const [status, setStatus] = useState<ShelfFilter>("watching");
+	const [status, setStatus] = useState<TabShelfFilter>("watching");
 	const [kind, setKind] = useState<KindFilter>("all");
 	const [query, setQuery] = useState("");
 	const [debouncedQuery, setDebouncedQuery] = useState("");
@@ -371,6 +409,10 @@ export function Library({
 		return onNotWatchedList(item, notWatchedIds);
 	}
 
+	function onNotWatchedShelf(item: LibraryItem) {
+		return isNotWatched(item) || isFavorite(item);
+	}
+
 	function isUnwatchedSeries(item: LibraryItem) {
 		if (item.kind !== "series") return false;
 		if (
@@ -389,7 +431,7 @@ export function Library({
 		if (shelf === "paused") return item.status === "paused";
 		if (shelf === "candidate") return item.status === "candidate";
 		if (shelf === "favorites") return isFavorite(item);
-		if (shelf === "queue") return isNotWatched(item);
+		if (shelf === "queue") return onNotWatchedShelf(item);
 		if (shelf === "unwatchedSeries") return isUnwatchedSeries(item);
 		if (shelf === "watched") return item.status === "watched";
 		return true;
@@ -400,20 +442,14 @@ export function Library({
 		for (const item of items)
 			unique.set(item.bamabinId ? `bamabin:${item.bamabinId}` : item.id, item);
 		const library = [...unique.values()];
-		return {
+		const tally: Record<TabShelfFilter, number> = {
 			all: library.length,
 			watching: library.filter(
 				(item) => isViewing(item) || item.status === "watching",
 			).length,
 			paused: library.filter((item) => item.status === "paused").length,
 			candidate: library.filter((item) => item.status === "candidate").length,
-			favorites: library.filter(
-				(item) =>
-					item.favorite ||
-					(favoriteIds?.includes(item.bamabinId ?? -1) ?? false),
-			).length,
-			queue: library.filter((item) => onNotWatchedList(item, notWatchedIds))
-				.length,
+			queue: library.filter((item) => onNotWatchedShelf(item)).length,
 			unwatchedSeries: library.filter(
 				(item) =>
 					item.kind === "series" &&
@@ -425,6 +461,7 @@ export function Library({
 			).length,
 			watched: library.filter((item) => item.status === "watched").length,
 		};
+		return tally;
 	}, [items, favoriteIds, notWatchedIds]);
 
 	const visible = useMemo(() => {
@@ -559,6 +596,69 @@ export function Library({
 		}
 	}
 
+	async function removeFromLibrary(id: string) {
+		const row = [...items, ...ephemeral].find((item) => item.id === id);
+		if (!row) return;
+		const name = cleanCatalogTitle(row.title);
+		const onlyEphemeral =
+			ephemeral.some((item) => item.id === id) &&
+			!items.some((item) => item.id === id);
+
+		const previousItems = items;
+		const previousEphemeral = ephemeral;
+		const previousFavorites = favoriteIds;
+		const previousSelected = selectedId;
+
+		function restore() {
+			rememberLibrary(previousItems, previousFavorites ?? undefined);
+			setFavoriteIds(previousFavorites);
+			setEphemeral(previousEphemeral);
+			setSelectedId(previousSelected);
+		}
+
+		if (onlyEphemeral) {
+			setEphemeral((prev) => prev.filter((item) => item.id !== id));
+			setSelectedId(null);
+			toast.success("Removed from library", {
+				description: name,
+				duration: 2800,
+			});
+			return;
+		}
+
+		const nextItems = items.filter((item) => item.id !== id);
+		let nextFavoriteIds = favoriteIds;
+		if (row.bamabinId != null && isFavorite(row) && favoriteIds) {
+			nextFavoriteIds = favoriteIds.filter((value) => value !== row.bamabinId);
+		}
+		rememberLibrary(nextItems, nextFavoriteIds ?? undefined);
+		setEphemeral((prev) => prev.filter((item) => item.id !== id));
+		setSelectedId(null);
+
+		try {
+			const response = await fetch(`/api/library?id=${encodeURIComponent(id)}`, {
+				method: "DELETE",
+			});
+			const body = (await response.json()) as {
+				items?: LibraryItem[];
+				error?: string;
+			};
+			if (!response.ok) {
+				restore();
+				toast.error(body.error || "Could not remove that title.");
+				return;
+			}
+			if (body.items) rememberLibrary(body.items);
+			toast.success("Removed from library", {
+				description: name,
+				duration: 2800,
+			});
+		} catch {
+			restore();
+			toast.error("Could not remove that title.");
+		}
+	}
+
 	async function logout() {
 		setBusy("logout");
 		await fetch("/api/auth/logout", { method: "POST" });
@@ -614,7 +714,7 @@ export function Library({
 					</button>
 				</div>
 
-				<div className="scroll-row mt-3 flex justify-center overflow-x-auto">
+				<div className="scroll-row mt-3 flex justify-between overflow-x-auto">
 					{FILTERS.map((filter) => (
 						<button
 							key={filter.id}
@@ -622,7 +722,7 @@ export function Library({
 							title={filter.label}
 							aria-label={`${filter.label}, ${counts[filter.id]}`}
 							onClick={() => setStatus(filter.id)}
-							className={`flex items-center gap-1 border-b-2 px-1.5 pb-1.5 pt-1 text-sm ${status === filter.id ? "border-[var(--ink)] text-[var(--ink)]" : "border-transparent text-[var(--muted)]"}`}
+							className={`flex flex-1 justify-center items-center gap-1 border-b-2 px-1.5 pb-1.5 pt-1 text-sm ${status === filter.id ? "border-[var(--ink)] text-[var(--ink)]" : "border-transparent text-[var(--muted)]"}`}
 						>
 							<ShelfIcon id={filter.id} />
 							<span className="tabular-nums">{counts[filter.id]}</span>
@@ -631,9 +731,7 @@ export function Library({
 				</div>
 			</header>
 
-			{busy ? (
-				<div className="mt-3 h-0.5 w-full animate-pulse bg-[var(--ink)]" />
-			) : null}
+			{busy ? <BusyBar busy={busy} /> : null}
 
 			<div className="relative mt-2 flex items-center gap-2">
 				<label className="sr-only" htmlFor="search">
@@ -761,9 +859,7 @@ export function Library({
 					<p className="serif text-3xl">Nothing in this shelf yet.</p>
 					<p className="mt-3 text-sm leading-6 text-[var(--muted)]">
 						{accountLimited &&
-						(status === "favorites" ||
-							status === "queue" ||
-							status === "unwatchedSeries")
+						(status === "queue" || status === "unwatchedSeries")
 							? "Bamabin blocked this list because the account is at its device limit."
 							: status === "paused"
 								? "Nothing is set aside. Open a title you started and mark it paused."
@@ -771,13 +867,13 @@ export function Library({
 									? "Nothing to consider yet. Search above and add a title as a candidate."
 									: status === "unwatchedSeries"
 										? "No unwatched series yet. They come from the Bamabin not-watched list."
-										: "Search above and add a title. Favorites and the not-watched list are read from Bamabin."}
+										: status === "queue"
+											? "Search above or sync from Bamabin. Favorites show with a heart on this shelf."
+											: "Search above and add a title."}
 					</p>
 					{accountLimited &&
 					devices.length &&
-					(status === "favorites" ||
-						status === "queue" ||
-						status === "unwatchedSeries") ? (
+					(status === "queue" || status === "unwatchedSeries") ? (
 						<p className="mt-3 text-sm leading-6 text-[var(--muted)]">
 							Signed-in devices:{" "}
 							{devices.map((device) => device.label).join(", ")}. Remove one in
@@ -791,6 +887,10 @@ export function Library({
 					{visible.map((item) => {
 						const spot = progressSpot(item);
 						const percent = spot?.progress ?? null;
+						const watchedLabel =
+							item.kind === "movie" && spot?.watchedSeconds != null
+								? formatWatchTime(spot.watchedSeconds)
+								: null;
 						const place =
 							spot?.episode != null
 								? spot.season
@@ -802,6 +902,7 @@ export function Library({
 							item.year && !name.trim().endsWith(String(item.year))
 								? String(item.year)
 								: null;
+						const favorite = isFavorite(item);
 						return (
 							<li key={item.id}>
 								<button
@@ -833,9 +934,27 @@ export function Library({
 												) : null}
 											</span>
 										) : null}
+										{percent != null ? (
+											<span className="mt-1.5 block h-1 overflow-hidden rounded-full bg-[var(--line)]">
+												<span
+													className="block h-full rounded-full bg-[var(--ink)]"
+													style={{
+														width: `${Math.max(4, Math.min(100, Math.round(percent)))}%`,
+													}}
+												/>
+											</span>
+										) : null}
 									</span>
-									<span className="shrink-0 text-sm tabular-nums text-[var(--muted)]">
-										{percent != null ? `${percent}%` : year}
+									<span className="flex shrink-0 items-center gap-2">
+										{favorite ? (
+											<span className="text-[#e11d48]" aria-hidden>
+												<Heart filled size={16} />
+											</span>
+										) : null}
+										<span className="text-sm tabular-nums text-[var(--muted)]">
+											{watchedLabel ??
+												(percent != null ? `${percent}%` : year)}
+										</span>
 									</span>
 								</button>
 							</li>
@@ -853,6 +972,7 @@ export function Library({
 					onClose={() => setSelectedId(null)}
 					onChange={(patch) => update(selected.id, patch)}
 					onBrowseCatalog={browseCatalog}
+					onRemove={() => void removeFromLibrary(selected.id)}
 				/>
 			) : null}
 		</main>
@@ -915,18 +1035,64 @@ function Poster({
 	className,
 }: { url?: string; title: string; className: string }) {
 	const src = posterProxy(url);
+	const imageRef = useRef<HTMLImageElement>(null);
+	const [ready, setReady] = useState(false);
+	const [failed, setFailed] = useState(false);
+
+	useLayoutEffect(() => {
+		const node = imageRef.current;
+		if (!node) return;
+		let cancelled = false;
+		const show = () => {
+			if (!cancelled && node.naturalWidth > 0) setReady(true);
+		};
+		if (node.complete && node.naturalWidth > 0) {
+			setReady(true);
+			return;
+		}
+		setFailed(false);
+		setReady(false);
+		node.addEventListener("load", show);
+		node.decode?.().then(show).catch(() => {
+			if (!cancelled && node.complete && node.naturalWidth === 0)
+				setFailed(true);
+		});
+		return () => {
+			cancelled = true;
+			node.removeEventListener("load", show);
+		};
+	}, [src]);
+
+	const letter = (
+		<div className="flex h-full w-full items-end p-3">
+			<span className="serif text-2xl leading-none">{title.slice(0, 1)}</span>
+		</div>
+	);
+
 	return (
-		<div className={`overflow-hidden rounded-md bg-[var(--soft)] ${className}`}>
-			{src ? (
-				// Posters are proxied from TMDB and Bamabin; next/image remote config is unnecessary here.
-				// eslint-disable-next-line @next/next/no-img-element
-				<img src={src} alt="" className="h-full w-full object-cover" />
+		<div
+			className={`relative overflow-hidden rounded-md bg-[var(--soft)] ${className}`}
+		>
+			{src && !failed ? (
+				<>
+					{ready ? null : (
+						<div className="skeleton absolute inset-0" aria-hidden />
+					)}
+					{/* Posters are proxied from TMDB and Bamabin; next/image remote config is unnecessary here. */}
+					{/* eslint-disable-next-line @next/next/no-img-element */}
+					<img
+						ref={imageRef}
+						src={src}
+						alt=""
+						loading="lazy"
+						decoding="async"
+						onLoad={() => setReady(true)}
+						onError={() => setFailed(true)}
+						className={`h-full w-full object-cover transition-opacity duration-500 ease-out motion-reduce:transition-none ${ready ? "opacity-100" : "opacity-0"}`}
+					/>
+				</>
 			) : (
-				<div className="flex h-full w-full items-end p-3">
-					<span className="serif text-2xl leading-none">
-						{title.slice(0, 1)}
-					</span>
-				</div>
+				letter
 			)}
 		</div>
 	);
@@ -937,32 +1103,52 @@ function PlaceCard({
 	season,
 	episode,
 	progress,
+	watchedSeconds,
+	durationSeconds,
 	color,
 }: {
 	label: string;
 	season?: number;
 	episode?: number;
 	progress?: number;
+	watchedSeconds?: number;
+	durationSeconds?: number;
 	color: string;
 }) {
 	const percent =
 		progress == null ? null : Math.max(0, Math.min(100, Math.round(progress)));
+	const clock =
+		watchedSeconds != null
+			? durationSeconds != null
+				? `${formatWatchTime(watchedSeconds)} of ${formatWatchTime(durationSeconds)}`
+				: formatWatchTime(watchedSeconds)
+			: null;
 	const place =
 		episode != null
 			? season != null
 				? `S${season} E${episode}`
 				: `E${episode}`
-			: "Partway through";
+			: null;
 	return (
 		<div className="mt-4">
 			<div className="flex items-baseline justify-between gap-3 text-sm">
 				<p>
 					<span className="text-[var(--muted)]">{label}</span>
-					<span className="text-[var(--muted)]"> · </span>
-					<span className="tabular-nums">{place}</span>
+					{place ? (
+						<>
+							<span className="text-[var(--muted)]"> · </span>
+							<span className="tabular-nums">{place}</span>
+						</>
+					) : null}
+					{clock ? (
+						<>
+							<span className="text-[var(--muted)]"> · </span>
+							<span className="tabular-nums">{clock}</span>
+						</>
+					) : null}
 				</p>
 				{percent != null ? (
-					<p className="tabular-nums text-[var(--muted)]">{percent}%</p>
+					<p className="tabular-nums text-base font-medium">{percent}%</p>
 				) : null}
 			</div>
 			{percent != null ? (
@@ -988,6 +1174,7 @@ function Detail({
 	onClose,
 	onChange,
 	onBrowseCatalog,
+	onRemove,
 }: {
 	item: LibraryItem;
 	saving: boolean;
@@ -996,6 +1183,7 @@ function Detail({
 	onClose: () => void;
 	onChange: (patch: Partial<LibraryItem>) => void;
 	onBrowseCatalog: (title: CatalogTitle) => void;
+	onRemove: () => void;
 }) {
 	const when = formatWhen(item.watchedAt);
 	const [open, setOpen] = useState(false);
@@ -1107,25 +1295,24 @@ function Detail({
 	const backdrop = detail?.backdropUrl || poster;
 	const title = cleanCatalogTitle(detail?.title || item.title);
 	const faTitle = detail?.faTitle || item.faTitle;
-	const activeEpisode =
-		item.kind === "series" && libraryWatchProof(item)
-			? (currentEpisode(item) ??
-				(item.status === "watching" &&
-				item.episode != null &&
-				(item.progressPercent == null || item.progressPercent < 95)
-					? {
-							season: item.season ?? 1,
-							episode: item.episode,
-							state: "viewing" as const,
-							progressPercent: item.progressPercent,
-						}
-					: undefined))
-			: undefined;
-	const movieProgress =
-		item.kind === "movie" && item.status === "watching"
-			? progressSpot(item)?.progress
-			: undefined;
-	const pausedAt = item.status === "paused" ? progressSpot(item) : null;
+	const positioned =
+		item.status === "watching" || item.status === "paused"
+			? {
+					...item,
+					season:
+						item.kind === "series" ? (item.season ?? detail?.season) : item.season,
+					episode:
+						item.kind === "series"
+							? (item.episode ?? detail?.episode)
+							: item.episode,
+					progressPercent: item.progressPercent ?? detail?.watchProgress,
+					progressSeconds: item.progressSeconds ?? detail?.watchSeconds,
+					durationSeconds: item.durationSeconds ?? detail?.durationSeconds,
+				}
+			: item;
+	const watchingAt =
+		item.status === "watching" ? progressSpot(positioned) : null;
+	const pausedAt = item.status === "paused" ? progressSpot(positioned) : null;
 	const ratings = [
 		detail?.imdbRating != null
 			? { label: "IMDb", value: String(detail.imdbRating) }
@@ -1150,7 +1337,9 @@ function Detail({
 		detail?.imdbVotes ? `${detail.imdbVotes.toLocaleString()} votes` : null,
 		when,
 	].filter(Boolean);
-	const overview = detail?.overview || item.overview;
+	const overviewEn =
+		detail?.overview ?? (detail?.overviewFa ? undefined : item.overview);
+	const overviewFa = detail?.overviewFa;
 
 	return (
 		<div className="fixed inset-0 z-30 flex justify-end">
@@ -1339,36 +1528,17 @@ function Detail({
 													}}
 												/>
 											</span>
-											{item.favorite ? (
-												<span className="relative inline-block pb-1 text-[#e11d48]">
-													Favorite
-													<span
-														aria-hidden
-														className="absolute inset-x-0 bottom-0 h-[3px] rounded-full"
-														style={{
-															backgroundImage:
-																"repeating-linear-gradient(-45deg, #e11d48 0 1.5px, transparent 1.5px 3.5px)",
-														}}
-													/>
-												</span>
-											) : null}
 										</p>
 									</div>
 
-									{activeEpisode ? (
+									{watchingAt ? (
 										<PlaceCard
 											label="Watching now"
-											season={activeEpisode.season}
-											episode={activeEpisode.episode}
-											progress={activeEpisode.progressPercent}
-											color={STATUS_COLOR.watching}
-										/>
-									) : null}
-
-									{movieProgress != null ? (
-										<PlaceCard
-											label="Watching now"
-											progress={movieProgress}
+											season={watchingAt.season}
+											episode={watchingAt.episode}
+											progress={watchingAt.progress}
+											watchedSeconds={watchingAt.watchedSeconds}
+											durationSeconds={watchingAt.durationSeconds}
 											color={STATUS_COLOR.watching}
 										/>
 									) : null}
@@ -1379,13 +1549,15 @@ function Detail({
 											season={pausedAt.season}
 											episode={pausedAt.episode}
 											progress={pausedAt.progress}
+											watchedSeconds={pausedAt.watchedSeconds}
+											durationSeconds={pausedAt.durationSeconds}
 											color={STATUS_COLOR.paused}
 										/>
 									) : null}
 
 									{item.kind === "series" ? (
 										<EpisodeBoard
-											item={item}
+											item={positioned}
 											seasons={detail?.seasons ?? []}
 											loading={loadingDetail}
 											saving={saving}
@@ -1399,17 +1571,22 @@ function Detail({
 										/>
 									) : null}
 
-									{overview ? (
+									{overviewEn || overviewFa ? (
 										<p className="mt-8 text-[11px] uppercase tracking-[0.18em] text-[var(--muted)]">
 											overview
 										</p>
 									) : null}
-									{detail?.overviewFa || overview ? (
+									{overviewEn ? (
+										<p className="mt-1 text-sm leading-6 text-[#3a3a3a]">
+											{overviewEn}
+										</p>
+									) : null}
+									{overviewFa ? (
 										<p
-											className="fa mt-1 text-sm leading-6 text-[#3a3a3a]"
+											className={`fa ${overviewEn ? "mt-4" : "mt-1"} text-sm leading-6 text-[#3a3a3a]`}
 											dir="rtl"
 										>
-											{detail?.overviewFa || overview}
+											{overviewFa}
 										</p>
 									) : null}
 
@@ -1457,6 +1634,15 @@ function Detail({
 											Open on Bamabin
 										</a>
 									) : null}
+
+									<button
+										type="button"
+										disabled={saving}
+										onClick={onRemove}
+										className="mt-8 block text-sm text-[var(--muted)] underline-offset-4 hover:text-[var(--ink)] hover:underline disabled:opacity-50"
+									>
+										Remove from library
+									</button>
 								</>
 							)}
 						</div>
@@ -2086,9 +2272,7 @@ function Settings({
 				</div>
 			</header>
 
-			{busy ? (
-				<div className="mt-3 h-0.5 w-full animate-pulse bg-[var(--ink)]" />
-			) : null}
+			{busy ? <BusyBar busy={busy} /> : null}
 
 			<section className="mt-6">
 				<p className="text-[10px] uppercase tracking-[0.22em] text-[var(--muted)]">

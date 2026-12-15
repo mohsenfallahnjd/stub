@@ -6,6 +6,7 @@ import {
 	cleanCatalogTitle,
 	decodeText,
 	formatCatalogSize,
+	hasPersian,
 	formatDeviceLabel,
 	actorPageUrl,
 	normalizeBamabinImageUrl,
@@ -14,7 +15,9 @@ import {
 } from "./media";
 
 function bamabinImage(value: unknown): string | undefined {
-	return typeof value === "string" ? normalizeBamabinImageUrl(value) : undefined;
+	return typeof value === "string"
+		? normalizeBamabinImageUrl(value)
+		: undefined;
 }
 import type {
 	BamabinDevice,
@@ -236,7 +239,8 @@ function remoteIsActive(remote: RemoteWatch): boolean {
 		remote.watched ||
 			remote.paused ||
 			remote.activelyWatching ||
-			(remote.progressPercent != null && remote.progressPercent < 100),
+			remote.progressPercent != null ||
+			remote.queued,
 	);
 }
 
@@ -286,6 +290,8 @@ function statusFromRemote(
 	if (!remote || !remoteIsActive(remote))
 		return remote?.queued ? "queue" : undefined;
 	if (remote.watched) return "watched";
+	if (remote.progressPercent != null && remote.progressPercent >= 95)
+		return "watched";
 	if (remote.paused) return "paused";
 	if (
 		remote.activelyWatching ||
@@ -361,7 +367,26 @@ type RemoteWatch = {
 	paused?: boolean;
 	activelyWatching?: boolean;
 	progressPercent?: number;
+	progressSeconds?: number;
+	durationSeconds?: number;
 };
+
+function rememberPlayback(
+	prev: RemoteWatch,
+	seconds: number,
+	duration: number,
+) {
+	const percent = Math.max(
+		0,
+		Math.min(100, Math.round((seconds / duration) * 100)),
+	);
+	if ((prev.progressPercent ?? -1) > percent && prev.progressSeconds != null)
+		return;
+	prev.progressSeconds = seconds;
+	prev.durationSeconds = duration;
+	prev.progressPercent = Math.max(prev.progressPercent ?? 0, percent);
+	if (percent < 95) prev.activelyWatching = true;
+}
 
 function asNumber(value: unknown): number | undefined {
 	const number =
@@ -414,6 +439,15 @@ function walkWatches(
 		}
 		if (obj.is_in_watchlist === true) prev.queued = true;
 
+		const play =
+			obj.play_status && typeof obj.play_status === "object"
+				? (obj.play_status as Record<string, unknown>)
+				: undefined;
+		const playSeason = play ? asNumber(play.season_id) : undefined;
+		const playEpisode = play ? asNumber(play.episode_id) : undefined;
+		const playTime = play ? asNumber(play.current_time) : undefined;
+		const playDuration = play ? asNumber(play.duration) : undefined;
+
 		const progress = asNumber(
 			obj.watch_percent ?? obj.progress_percent ?? obj.watch_progress,
 		);
@@ -422,21 +456,26 @@ function walkWatches(
 		const hasActivity =
 			Boolean(prev.watched || prev.paused || prev.activelyWatching) ||
 			progress != null ||
-			(watchTime != null && duration != null && duration > 0);
+			(watchTime != null && duration != null && duration > 0) ||
+			(playTime != null && playDuration != null && playDuration > 0) ||
+			(playSeason != null && playSeason > 0 && playEpisode != null && playEpisode > 0);
 
 		if (hasActivity) {
-			if (season && season > 0) prev.season = season;
-			if (episode && episode > 0) prev.episode = episode;
+			const nextSeason = playSeason && playSeason > 0 ? playSeason : season;
+			const nextEpisode = playEpisode && playEpisode > 0 ? playEpisode : episode;
+			if (nextSeason && nextSeason > 0) prev.season = nextSeason;
+			if (nextEpisode && nextEpisode > 0) prev.episode = nextEpisode;
+		}
+		if (playTime != null && playDuration != null && playDuration > 0) {
+			rememberPlayback(prev, playTime, playDuration);
 		}
 		if (progress != null && progress >= 0 && progress <= 100 && hasActivity) {
 			prev.progressPercent = Math.max(prev.progressPercent ?? 0, progress);
+			if (progress >= 95) prev.watched = true;
 		}
 		if (watchTime != null && duration != null && duration > 0 && hasActivity) {
-			const percent = Math.max(
-				0,
-				Math.min(100, Math.round((watchTime / duration) * 100)),
-			);
-			prev.progressPercent = Math.max(prev.progressPercent ?? 0, percent);
+			rememberPlayback(prev, watchTime, duration);
+			if ((prev.progressPercent ?? 0) >= 95) prev.watched = true;
 		}
 		found.set(id, prev);
 	}
@@ -523,10 +562,11 @@ async function readShelf(
 	apiBase: string,
 	token: string,
 	path: string,
+	status: WatchStatus,
 ): Promise<{ items: LibraryItem[]; complete: boolean }> {
 	const items: LibraryItem[] = [];
 	const seen = new Set<number>();
-	for (let page = 1; page <= 5; page += 1) {
+	for (let page = 1; page <= 8; page += 1) {
 		const body = await bamabinJson(apiBase, `${path}?page=${page}`, token);
 		if (!body || typeof body !== "object") return { items, complete: false };
 		const record = body as {
@@ -539,8 +579,17 @@ async function readShelf(
 		collectPosts(record.result ?? record.data ?? record, found);
 		let added = 0;
 		for (const post of found.values()) {
-			const item = shelfItem(post, "queue", false);
+			const item = shelfItem(post, status, false);
 			if (!item?.bamabinId || seen.has(item.bamabinId)) continue;
+			const remote = remoteWatchFromPost(post);
+			if (remote?.season && remote.season > 0) item.season = remote.season;
+			if (remote?.episode && remote.episode > 0) item.episode = remote.episode;
+			if (remote?.progressPercent != null)
+				item.progressPercent = remote.progressPercent;
+			if (remote?.progressSeconds != null)
+				item.progressSeconds = remote.progressSeconds;
+			if (remote?.durationSeconds != null)
+				item.durationSeconds = remote.durationSeconds;
 			seen.add(item.bamabinId);
 			items.push(item);
 			added += 1;
@@ -690,37 +739,359 @@ export async function setSavedVideo(
 	throw new Error("Bamabin did not update the favorite.");
 }
 
-export async function fetchAccountShelves(
+type BamabinEnvelope = { status?: boolean; message?: string; result?: unknown };
+
+async function readBamabinEnvelope(
+	response: Response,
+	fallback: string,
+): Promise<BamabinEnvelope> {
+	const text = await response.text();
+	try {
+		return JSON.parse(text) as BamabinEnvelope;
+	} catch {
+		throw new Error(fallback);
+	}
+}
+
+function bamabinSiteRoot(apiBase: string): string {
+	const root = apiBase.replace(/\/$/, "");
+	return root.endsWith("/api") ? root.slice(0, -4) : root;
+}
+
+type BamabinRemoteWatchStatus = "not_watched" | "watching" | "paused" | "watched";
+
+function remoteWatchStatusFromFilmmark(
+	status: WatchStatus,
+): BamabinRemoteWatchStatus {
+	if (status === "watched") return "watched";
+	if (status === "paused") return "paused";
+	if (status === "watching") return "watching";
+	return "not_watched";
+}
+
+function watchFieldsFromItem(
+	item: Pick<LibraryItem, "kind" | "status" | "season" | "episode">,
+): {
+	watch_status: BamabinRemoteWatchStatus;
+	season_id: number;
+	episode_id: number;
+} {
+	const watch_status = remoteWatchStatusFromFilmmark(item.status);
+	const season_id =
+		item.kind === "series" && item.season && item.season > 0
+			? item.season
+			: 0;
+	const episode_id =
+		item.kind === "series" && item.episode && item.episode > 0
+			? item.episode
+			: 0;
+	return { watch_status, season_id, episode_id };
+}
+
+export async function setBamabinWatchStatus(
 	apiBase: string,
 	token: string,
-): Promise<{
+	postId: number,
+	item: Pick<LibraryItem, "kind" | "status" | "season" | "episode" | "episodes">,
+): Promise<void> {
+	if (!token) throw new Error("Bamabin is not signed in.");
+	let status = item.status;
+	if (
+		item.kind === "series" &&
+		(status === "candidate" || status === "queue") &&
+		((item.season != null && item.season > 0) ||
+			(item.episodes != null && item.episodes.length > 0))
+	) {
+		status = "watching";
+	}
+	const { watch_status, season_id, episode_id } = watchFieldsFromItem({
+		...item,
+		status,
+	});
+	const apiRoot = apiBase.replace(/\/$/, "");
+	const siteRoot = bamabinSiteRoot(apiBase);
+	const attempts: { url: string; form: Record<string, string> }[] = [
+		{
+			url: `${apiRoot}/save-watch-status`,
+			form: {
+				post_id: String(postId),
+				watch_status,
+				season_id: String(season_id),
+				episode_id: String(episode_id),
+			},
+		},
+		{
+			url: `${apiRoot}/post/${postId}/save-watch-status`,
+			form: {
+				watch_status,
+				season_id: String(season_id),
+				episode_id: String(episode_id),
+			},
+		},
+		{
+			url: `${siteRoot}/post/${postId}/save-watch-status/`,
+			form: {
+				watch_status,
+				season_id: String(season_id),
+				episode_id: String(episode_id),
+			},
+		},
+	];
+	let lastError = "Bamabin did not update watch status.";
+	for (const attempt of attempts) {
+		const form = new FormData();
+		for (const [key, value] of Object.entries(attempt.form))
+			form.append(key, value);
+		const response = await fetch(attempt.url, {
+			method: "POST",
+			headers: authHeaders(token),
+			body: form,
+			cache: "no-store",
+		});
+		const body = await readBamabinEnvelope(response, lastError);
+		if (body.status) return;
+		lastError = body.message || lastError;
+	}
+	throw new Error(lastError);
+}
+
+export async function deleteBamabinWatchStatus(
+	apiBase: string,
+	token: string,
+	postId: number,
+): Promise<void> {
+	if (!token) throw new Error("Bamabin is not signed in.");
+	const apiRoot = apiBase.replace(/\/$/, "");
+	const siteRoot = bamabinSiteRoot(apiBase);
+	const attempts: {
+		url: string;
+		method: "DELETE" | "POST";
+		form?: Record<string, string>;
+	}[] = [
+		{ url: `${apiRoot}/post/${postId}/delete-watch-status`, method: "DELETE" },
+		{ url: `${siteRoot}/post/${postId}/delete-watch-status/`, method: "DELETE" },
+		{
+			url: `${apiRoot}/save-watch-status`,
+			method: "POST",
+			form: {
+				post_id: String(postId),
+				watch_status: "not_watched",
+				season_id: "0",
+				episode_id: "0",
+			},
+		},
+	];
+	let lastError = "Bamabin did not remove watch status.";
+	for (const attempt of attempts) {
+		const init: RequestInit = {
+			method: attempt.method,
+			headers: authHeaders(token),
+			cache: "no-store",
+		};
+		if (attempt.form) {
+			const form = new FormData();
+			for (const [key, value] of Object.entries(attempt.form))
+				form.append(key, value);
+			init.body = form;
+		}
+		const response = await fetch(attempt.url, init);
+		const body = await readBamabinEnvelope(response, lastError);
+		if (body.status) return;
+		lastError = body.message || lastError;
+	}
+	throw new Error(lastError);
+}
+
+export type BamabinAccountSnapshot = {
 	favorites: LibraryItem[];
 	favoritesComplete: boolean;
 	notWatched: LibraryItem[];
+	watching: LibraryItem[];
+	paused: LibraryItem[];
+	watched: LibraryItem[];
+	shelvesComplete: boolean;
 	limited: boolean;
 	devices: BamabinDevice[];
-}> {
+};
+
+export async function fetchAccountShelves(
+	apiBase: string,
+	token: string,
+): Promise<BamabinAccountSnapshot> {
 	const { devices, accessLimited } = await fetchBamabinDevices(apiBase, token);
 	if (!token || accessLimited) {
 		return {
 			favorites: [],
 			favoritesComplete: false,
 			notWatched: [],
+			watching: [],
+			paused: [],
+			watched: [],
+			shelvesComplete: false,
 			limited: Boolean(token) && accessLimited,
 			devices,
 		};
 	}
 
-	const [favorites, notWatched] = await Promise.all([
-		readShelf(apiBase, token, "/saved-videos"),
-		readShelf(apiBase, token, "/watch_status_posts/not_watched"),
+	const [favorites, notWatched, watching, paused, watched] = await Promise.all([
+		readShelf(apiBase, token, "/saved-videos", "queue"),
+		readShelf(apiBase, token, "/watch_status_posts/not_watched", "queue"),
+		readShelf(apiBase, token, "/watch_status_posts/watching", "watching"),
+		readShelf(apiBase, token, "/watch_status_posts/paused", "paused"),
+		readShelf(apiBase, token, "/watch_status_posts/watched", "watched"),
 	]);
 	return {
 		favorites: favorites.items.map((item) => ({ ...item, favorite: true })),
 		favoritesComplete: favorites.complete,
 		notWatched: notWatched.items,
+		watching: watching.items,
+		paused: paused.items,
+		watched: watched.items,
+		shelvesComplete:
+			notWatched.complete &&
+			watching.complete &&
+			paused.complete &&
+			watched.complete,
 		limited: false,
 		devices,
+	};
+}
+
+function preferShelfItem(current: LibraryItem, incoming: LibraryItem): LibraryItem {
+	const incomingWins = rankStatus(incoming.status) >= rankStatus(current.status);
+	const primary = incomingWins ? incoming : current;
+	const secondary = incomingWins ? current : incoming;
+	return {
+		...secondary,
+		...primary,
+		status: primary.status,
+		favorite: current.favorite || incoming.favorite,
+		posterUrl: primary.posterUrl || secondary.posterUrl,
+		faTitle: primary.faTitle || secondary.faTitle,
+		pageUrl: primary.pageUrl || secondary.pageUrl,
+		season: primary.season ?? secondary.season,
+		episode: primary.episode ?? secondary.episode,
+		progressPercent: primary.progressPercent ?? secondary.progressPercent,
+		progressSeconds: primary.progressSeconds ?? secondary.progressSeconds,
+		durationSeconds: primary.durationSeconds ?? secondary.durationSeconds,
+	};
+}
+
+export function mergeBamabinAccount(
+	current: LibraryItem[],
+	dismissed: Set<number>,
+	shelves: BamabinAccountSnapshot,
+	remotes: RemoteWatch[],
+): LibraryItem[] {
+	const byId = new Map(current.map((item) => [item.id, item]));
+	const remoteWatch = new Map<string, LibraryItem>();
+	for (const item of [
+		...shelves.notWatched,
+		...shelves.watching,
+		...shelves.paused,
+		...shelves.watched,
+	]) {
+		if (item.bamabinId != null && dismissed.has(item.bamabinId)) continue;
+		const prev = remoteWatch.get(item.id);
+		remoteWatch.set(item.id, prev ? preferShelfItem(prev, item) : item);
+	}
+
+	for (const item of remoteWatch.values()) {
+		const prev = byId.get(item.id);
+		if (!prev) {
+			byId.set(item.id, item);
+			continue;
+		}
+		if (
+			prev.status === "candidate" &&
+			rankStatus(item.status) <= rankStatus("candidate")
+		) {
+			byId.set(item.id, {
+				...prev,
+				posterUrl: prev.posterUrl || item.posterUrl,
+				faTitle: prev.faTitle || item.faTitle,
+				pageUrl: prev.pageUrl || item.pageUrl,
+			});
+			continue;
+		}
+		const remoteStatus =
+			prev.status === "paused" &&
+			(item.status === "watching" || item.status === "queue")
+				? prev.status
+				: item.status;
+		byId.set(item.id, {
+			...prev,
+			kind: prev.kind,
+			title: prev.title || item.title,
+			faTitle: prev.faTitle || item.faTitle,
+			year: prev.year ?? item.year,
+			posterUrl: prev.posterUrl || item.posterUrl,
+			pageUrl: prev.pageUrl || item.pageUrl,
+			overview: prev.overview || item.overview,
+			imdbId: prev.imdbId || item.imdbId,
+			imdbRating: prev.imdbRating ?? item.imdbRating,
+			status: remoteStatus,
+			season: item.season ?? prev.season,
+			episode: item.episode ?? prev.episode,
+			progressPercent: item.progressPercent ?? prev.progressPercent,
+			progressSeconds: item.progressSeconds ?? prev.progressSeconds,
+			durationSeconds: item.durationSeconds ?? prev.durationSeconds,
+			episodes: prev.episodes,
+			favorite: prev.favorite,
+			updatedAt: prev.updatedAt,
+		});
+	}
+
+	for (const item of shelves.favorites) {
+		if (item.bamabinId != null && dismissed.has(item.bamabinId)) continue;
+		const prev = byId.get(item.id);
+		if (!prev) {
+			byId.set(item.id, { ...item, favorite: true, status: "queue" });
+			continue;
+		}
+		byId.set(item.id, {
+			...prev,
+			favorite: true,
+			posterUrl: prev.posterUrl || item.posterUrl,
+			faTitle: prev.faTitle || item.faTitle,
+		});
+	}
+
+	if (shelves.favoritesComplete && !shelves.limited) {
+		const remoteFavorites = new Set(
+			shelves.favorites
+				.map((item) => item.bamabinId)
+				.filter((id): id is number => id != null),
+		);
+		for (const [id, item] of byId) {
+			if (item.bamabinId == null || dismissed.has(item.bamabinId)) continue;
+			const onBamabin = remoteFavorites.has(item.bamabinId);
+			if (item.favorite === onBamabin) continue;
+			byId.set(id, { ...item, favorite: onBamabin });
+		}
+	}
+
+	return applyRemoteWatchToLibrary([...byId.values()], remotes).map(
+		settleFinishedMovie,
+	);
+}
+
+function settleFinishedMovie(item: LibraryItem): LibraryItem {
+	if (item.kind !== "movie" || item.status === "candidate" || item.status === "paused")
+		return item;
+	const ratio =
+		item.progressSeconds != null &&
+		item.durationSeconds != null &&
+		item.durationSeconds > 0
+			? item.progressSeconds / item.durationSeconds
+			: 0;
+	if ((item.progressPercent ?? 0) < 95 && ratio < 0.95) return item;
+	return {
+		...item,
+		status: "watched",
+		progressPercent: 100,
+		season: undefined,
+		episode: undefined,
 	};
 }
 
@@ -754,7 +1125,50 @@ export async function fetchRemoteWatches(
 		if (record.message === "Unauthorized") continue;
 		walkWatches(record.result ?? record.data ?? record, found);
 	}
-	return [...found.values()].slice(0, 80);
+	return [...found.values()];
+}
+
+function remoteWatchFromPost(post: BamabinPost): RemoteWatch | undefined {
+	const found = new Map<number, RemoteWatch>();
+	walkWatches(post, found);
+	return post.id ? found.get(post.id) : undefined;
+}
+
+export function applyRemoteWatchToLibrary(
+	items: LibraryItem[],
+	remotes: RemoteWatch[],
+): LibraryItem[] {
+	const remoteById = new Map(remotes.map((row) => [row.id, row]));
+	return items.map((item) => {
+		const id = item.bamabinId;
+		if (id == null) return item;
+		const remote = remoteById.get(id);
+		if (!remote) return item;
+		const remoteStatus = statusFromRemote(remote);
+		const raise =
+			item.status !== "candidate" &&
+			remoteStatus != null &&
+			rankStatus(remoteStatus) > rankStatus(item.status);
+		const next: LibraryItem = raise ? { ...item, status: remoteStatus } : { ...item };
+		if (item.status === "candidate" && !raise) return item;
+		if (next.kind === "movie") {
+			if (next.status === "watched" && remote.progressPercent == null) {
+				next.progressPercent = next.progressPercent ?? 100;
+			} else if (remote.progressPercent != null) {
+				next.progressPercent = remote.progressPercent;
+			}
+			if (remote.progressSeconds != null)
+				next.progressSeconds = remote.progressSeconds;
+			if (remote.durationSeconds != null)
+				next.durationSeconds = remote.durationSeconds;
+		} else {
+			if (remote.season && remote.season > 0) next.season = remote.season;
+			if (remote.episode && remote.episode > 0) next.episode = remote.episode;
+			if (remote.progressPercent != null)
+				next.progressPercent = remote.progressPercent;
+		}
+		return next;
+	});
 }
 
 function findToken(value: unknown, depth = 0): string | undefined {
@@ -847,6 +1261,60 @@ function plain(value: unknown): string | undefined {
 	return text || undefined;
 }
 
+function overviewsFromRaw(raw: {
+	en_summary?: unknown;
+	summary?: unknown;
+}): { overview?: string; overviewFa?: string } {
+	const enField = plain(raw.en_summary);
+	const summaryField = plain(raw.summary);
+
+	if (enField && summaryField) {
+		const enIsPersian = hasPersian(enField);
+		const sumIsPersian = hasPersian(summaryField);
+		if (!enIsPersian && sumIsPersian) {
+			return { overview: enField, overviewFa: summaryField };
+		}
+		if (enIsPersian && !sumIsPersian) {
+			return { overview: summaryField, overviewFa: enField };
+		}
+		return enIsPersian ? { overviewFa: enField } : { overview: enField };
+	}
+
+	if (enField) {
+		return hasPersian(enField)
+			? { overviewFa: enField }
+			: { overview: enField };
+	}
+	if (summaryField) {
+		return hasPersian(summaryField)
+			? { overviewFa: summaryField }
+			: { overview: summaryField };
+	}
+	return {};
+}
+
+async function overviewFaFromPublicPage(
+	pageUrl: string,
+): Promise<string | undefined> {
+	try {
+		const response = await fetch(pageUrl, {
+			headers: {
+				Accept: "text/html",
+				"User-Agent": "Mozilla/5.0 (compatible; Filmmark/1.0)",
+			},
+			cache: "no-store",
+			signal: AbortSignal.timeout(15_000),
+		});
+		if (!response.ok) return undefined;
+		const html = await response.text();
+		const match = html.match(/id="summary-span"[^>]*>([\s\S]*?)<\/span>/i);
+		const text = match ? plain(match[1]) : undefined;
+		return text && hasPersian(text) ? text : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 type RawCatalogPost = {
 	id?: number;
 	title?: string;
@@ -878,7 +1346,9 @@ function catalogFromPosts(value: unknown, limit = 12): CatalogTitle[] {
 			posterUrl: bamabinImage(raw.thumbnail),
 			overview: plain(raw.en_summary) || plain(raw.summary),
 			imdbRating: Number.isFinite(rating) && rating > 0 ? rating : undefined,
-			pageUrl: publicPageUrl(typeof raw.link === "string" ? raw.link : undefined),
+			pageUrl: publicPageUrl(
+				typeof raw.link === "string" ? raw.link : undefined,
+			),
 		});
 		if (titles.length >= limit) break;
 	}
@@ -902,7 +1372,9 @@ function castFromAgents(value: unknown, limit = 24): CastMember[] {
 			id,
 			name: raw.name.trim(),
 			avatarUrl: bamabinImage(raw.avatar),
-			pageUrl: actorPageUrl(typeof raw.link === "string" ? raw.link : undefined),
+			pageUrl: actorPageUrl(
+				typeof raw.link === "string" ? raw.link : undefined,
+			),
 		});
 		if (cast.length >= limit) break;
 	}
@@ -933,7 +1405,9 @@ export async function resolveBamabinIdFromPageUrl(
 	}
 }
 
-async function filmographyFromActorPage(pageUrl: string): Promise<CatalogTitle[]> {
+async function filmographyFromActorPage(
+	pageUrl: string,
+): Promise<CatalogTitle[]> {
 	try {
 		const response = await fetch(pageUrl, {
 			headers: {
@@ -1010,7 +1484,9 @@ function personFromActorHtml(
 export async function getPersonDetail(
 	member: Pick<CastMember, "id" | "name" | "avatarUrl" | "pageUrl">,
 ): Promise<PersonDetail | null> {
-	const pageUrl = member.pageUrl ? actorPageUrl(member.pageUrl) ?? member.pageUrl : undefined;
+	const pageUrl = member.pageUrl
+		? (actorPageUrl(member.pageUrl) ?? member.pageUrl)
+		: undefined;
 	if (!pageUrl) {
 		return {
 			id: member.id,
@@ -1069,8 +1545,16 @@ export async function getTitleDetail(
 			? `${Math.max(1, Math.round(minutes > 400 ? minutes / 60 : minutes))} min`
 			: undefined;
 	const likes = raw.like_info as { like_percent?: number } | undefined;
-	const season = accessLimited ? undefined : asNumber(raw.watch_season_id);
-	const episode = accessLimited ? undefined : asNumber(raw.watch_episode_id);
+	const watch = accessLimited ? undefined : remoteWatchFromPost(post);
+	const season = accessLimited
+		? undefined
+		: (watch?.season ?? asNumber(raw.watch_season_id));
+	const episode = accessLimited
+		? undefined
+		: (watch?.episode ?? asNumber(raw.watch_episode_id));
+	const watchProgress = accessLimited ? undefined : watch?.progressPercent;
+	const watchSeconds = accessLimited ? undefined : watch?.progressSeconds;
+	const durationSeconds = accessLimited ? undefined : watch?.durationSeconds;
 	const kind = asKind(typeof raw.type === "string" ? raw.type : undefined);
 	let seasons = seasonsFrom(raw.series_dlbox);
 	const pageUrl = publicPageUrl(
@@ -1085,6 +1569,10 @@ export async function getTitleDetail(
 		runtime,
 		accessLimited,
 	});
+	let { overview, overviewFa } = overviewsFromRaw(raw);
+	if (!overviewFa && pageUrl) {
+		overviewFa = await overviewFaFromPublicPage(pageUrl);
+	}
 	return {
 		id: post.id,
 		kind,
@@ -1093,8 +1581,8 @@ export async function getTitleDetail(
 		year: post.years?.[0],
 		posterUrl: bamabinImage(raw.thumbnail),
 		backdropUrl: bamabinImage(raw.bg_thumbnail),
-		overview: plain(raw.en_summary),
-		overviewFa: plain(raw.summary),
+		overview,
+		overviewFa,
 		imdbId: post.imdb_id || undefined,
 		imdbRating: Number.isFinite(rating) && rating > 0 ? rating : undefined,
 		imdbVotes: votes,
@@ -1113,6 +1601,9 @@ export async function getTitleDetail(
 		pageUrl,
 		season: season && season > 0 ? season : undefined,
 		episode: episode && episode > 0 ? episode : undefined,
+		watchProgress,
+		watchSeconds,
+		durationSeconds,
 		seasons,
 		accessLimited,
 		catalogSize,
@@ -1210,6 +1701,7 @@ export async function syncBamabinLibrary(options: {
 }): Promise<{ items: LibraryItem[]; missing: number[] }> {
 	const local = await readLocalWatches(options.dbPath);
 	const remote = await fetchRemoteWatches(options.apiBase, options.token);
+	const remoteById = new Map(remote.map((row) => [row.id, row]));
 	const now = new Date().toISOString();
 	const byId = new Map<number, { local?: LocalWatch; remote?: RemoteWatch }>();
 	for (const watch of local) byId.set(watch.id, { local: watch });
@@ -1217,6 +1709,21 @@ export async function syncBamabinLibrary(options: {
 		const row = byId.get(watch.id) ?? {};
 		row.remote = watch;
 		byId.set(watch.id, row);
+	}
+	if (options.library?.length) {
+		for (const lib of options.library) {
+			const id = lib.bamabinId;
+			if (id == null) continue;
+			const row = remoteById.get(id);
+			if (!row) continue;
+			const remoteStatus = statusFromRemote(row);
+			if (!remoteStatus || rankStatus(remoteStatus) <= rankStatus(lib.status))
+				continue;
+			const current = byId.get(id) ?? {};
+			current.remote = row;
+			if (!current.local) current.local = localFromRemote(row);
+			byId.set(id, current);
+		}
 	}
 
 	const items: LibraryItem[] = [];

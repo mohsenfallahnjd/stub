@@ -1,5 +1,9 @@
 import type { LibraryItem, MediaKind, TitleDetail, WatchStatus } from "./types";
 
+export function hasPersian(value: string): boolean {
+  return /[\u0600-\u06FF]/.test(value);
+}
+
 export function decodeText(value: string): string {
   return value
     .replace(/&#(\d+);/g, (_, code: string) => String.fromCodePoint(Number(code)))
